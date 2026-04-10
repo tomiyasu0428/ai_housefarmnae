@@ -1,0 +1,9 @@
+[Unit]
+Description=Project Nae SwitchBot meter capture
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/project-nae/config/switchbot-capture.env
+ExecStart=/usr/bin/python3 %h/project-nae/services/capture_switchbot_reading.py

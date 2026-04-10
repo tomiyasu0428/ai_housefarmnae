@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Project Nae Airtable sync hourly
+
+[Timer]
+OnCalendar=*-*-* *:20:00
+Persistent=true
+Unit=project-nae-airtable-sync.service
+
+[Install]
+WantedBy=timers.target

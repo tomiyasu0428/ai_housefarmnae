@@ -1,0 +1,155 @@
+{
+  "base_name": "Project Nae",
+  "description": "Human-facing database for Project Nae. High-frequency operational data stays in SQLite/D1; Airtable stores summaries, decisions, media metadata, tasks, logs, and settings.",
+  "tables": [
+    {
+      "name": "Plants",
+      "primary_field": "plant_id",
+      "fields": [
+        { "name": "plant_id", "type": "singleLineText" },
+        { "name": "name", "type": "singleLineText" },
+        { "name": "species", "type": "singleLineText" },
+        { "name": "planted_at", "type": "date", "options": { "dateFormat": { "name": "iso" } } },
+        {
+          "name": "status",
+          "type": "singleSelect",
+          "options": { "choices": ["growing", "harvested", "dead"] }
+        },
+        { "name": "location", "type": "singleLineText" }
+      ]
+    },
+    {
+      "name": "Daily Summaries",
+      "primary_field": "summary_id",
+      "fields": [
+        { "name": "summary_id", "type": "singleLineText" },
+        { "name": "plant_id", "type": "singleLineText" },
+        { "name": "plant_link", "type": "linkedRecord", "linked_table": "Plants" },
+        { "name": "date", "type": "date", "options": { "dateFormat": { "name": "iso" } } },
+        { "name": "avg_soil_moisture", "type": "number", "options": { "precision": 2 } },
+        { "name": "min_soil_moisture", "type": "number", "options": { "precision": 2 } },
+        { "name": "max_soil_moisture", "type": "number", "options": { "precision": 2 } },
+        { "name": "avg_temperature", "type": "number", "options": { "precision": 2 } },
+        { "name": "avg_humidity", "type": "number", "options": { "precision": 2 } },
+        { "name": "avg_light", "type": "number", "options": { "precision": 2 } },
+        { "name": "total_watering_count", "type": "number", "options": { "precision": 0 } },
+        { "name": "total_watering_sec", "type": "number", "options": { "precision": 0 } },
+        { "name": "note", "type": "multilineText" }
+      ]
+    },
+    {
+      "name": "AI Decisions",
+      "primary_field": "decision_id",
+      "fields": [
+        { "name": "decision_id", "type": "singleLineText" },
+        { "name": "plant_id", "type": "singleLineText" },
+        { "name": "plant_link", "type": "linkedRecord", "linked_table": "Plants" },
+        { "name": "timestamp", "type": "dateTime", "options": { "timeZone": "utc" } },
+        { "name": "health_score", "type": "number", "options": { "precision": 1 } },
+        {
+          "name": "decision",
+          "type": "singleSelect",
+          "options": { "choices": ["water", "wait", "alert"] }
+        },
+        { "name": "reason", "type": "multilineText" },
+        { "name": "confidence", "type": "number", "options": { "precision": 2 } },
+        { "name": "sensor_snapshot", "type": "multilineText" },
+        { "name": "image_url", "type": "url" },
+        { "name": "image_analysis", "type": "multilineText" }
+      ]
+    },
+    {
+      "name": "Media",
+      "primary_field": "media_id",
+      "fields": [
+        { "name": "media_id", "type": "singleLineText" },
+        { "name": "plant_id", "type": "singleLineText" },
+        { "name": "plant_link", "type": "linkedRecord", "linked_table": "Plants" },
+        { "name": "timestamp", "type": "dateTime", "options": { "timeZone": "utc" } },
+        {
+          "name": "type",
+          "type": "singleSelect",
+          "options": { "choices": ["image", "video"] }
+        },
+        { "name": "url", "type": "url" },
+        {
+          "name": "angle",
+          "type": "singleSelect",
+          "options": { "choices": ["top", "side"] }
+        },
+        { "name": "analysis_result", "type": "multilineText" },
+        { "name": "note", "type": "multilineText" }
+      ]
+    },
+    {
+      "name": "Tasks",
+      "primary_field": "task_id",
+      "fields": [
+        { "name": "task_id", "type": "singleLineText" },
+        { "name": "title", "type": "singleLineText" },
+        {
+          "name": "status",
+          "type": "singleSelect",
+          "options": { "choices": ["todo", "doing", "done"] }
+        },
+        { "name": "due_date", "type": "date", "options": { "dateFormat": { "name": "iso" } } },
+        {
+          "name": "assigned_to",
+          "type": "singleSelect",
+          "options": { "choices": ["Hiroki", "Nae"] }
+        },
+        { "name": "related_plant_id", "type": "singleLineText" },
+        { "name": "related_plant", "type": "linkedRecord", "linked_table": "Plants" },
+        { "name": "note", "type": "multilineText" }
+      ]
+    },
+    {
+      "name": "Nae Logs",
+      "primary_field": "post_id",
+      "fields": [
+        { "name": "post_id", "type": "singleLineText" },
+        { "name": "x_post_id", "type": "singleLineText" },
+        { "name": "timestamp", "type": "dateTime", "options": { "timeZone": "utc" } },
+        {
+          "name": "type",
+          "type": "singleSelect",
+          "options": {
+            "choices": [
+              "morning_log",
+              "evening_log",
+              "watering",
+              "mentor_mention",
+              "milestone",
+              "reflection",
+              "learning",
+              "reply"
+            ]
+          }
+        },
+        { "name": "content", "type": "multilineText" },
+        {
+          "name": "language",
+          "type": "singleSelect",
+          "options": { "choices": ["JP", "EN"] }
+        },
+        {
+          "name": "phase",
+          "type": "singleSelect",
+          "options": { "choices": ["Phase1", "Phase2", "Phase3", "Phase4"] }
+        },
+        { "name": "related_decision_id", "type": "singleLineText" },
+        { "name": "engagement", "type": "number", "options": { "precision": 0 } },
+        { "name": "reply_to", "type": "singleLineText" }
+      ]
+    },
+    {
+      "name": "Settings",
+      "primary_field": "key",
+      "fields": [
+        { "name": "key", "type": "singleLineText" },
+        { "name": "value", "type": "singleLineText" },
+        { "name": "description", "type": "multilineText" }
+      ]
+    }
+  ]
+}

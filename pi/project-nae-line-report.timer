@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Project Nae LINE status report at morning, noon, and evening
+
+[Timer]
+OnCalendar=*-*-* 07:00:00 Asia/Tokyo
+OnCalendar=*-*-* 12:00:00 Asia/Tokyo
+OnCalendar=*-*-* 18:00:00 Asia/Tokyo
+Persistent=true
+Unit=project-nae-line-report.service
+
+[Install]
+WantedBy=timers.target

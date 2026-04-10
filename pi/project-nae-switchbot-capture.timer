@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Project Nae SwitchBot meter capture every hour
+
+[Timer]
+OnCalendar=*-*-* *:05:00
+Persistent=true
+Unit=project-nae-switchbot-capture.service
+
+[Install]
+WantedBy=timers.target

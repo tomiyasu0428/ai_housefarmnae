@@ -1,0 +1,10 @@
+[Unit]
+Description=Project Nae daily summary refresh and Airtable sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/project-nae
+EnvironmentFile=%h/project-nae/config/airtable-sync.env
+ExecStart=/usr/bin/python3 %h/project-nae/services/sync_airtable_records.py --refresh-daily --only daily_aggregates

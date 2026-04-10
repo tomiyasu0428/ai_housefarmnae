@@ -1,0 +1,15 @@
+[Unit]
+Description=Project Nae quick tunnel for LINE webhook receiver
+After=network-online.target project-nae-line-webhook.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/tomiyasu16/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8788
+StandardOutput=append:/home/tomiyasu16/project-nae/logs/cloudflared-quick-tunnel.log
+StandardError=append:/home/tomiyasu16/project-nae/logs/cloudflared-quick-tunnel.log
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

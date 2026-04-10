@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""Capture a frame from a Raspberry Pi USB camera and record it in SQLite."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def local_capture_stamp(captured_at: datetime) -> str:
+    return captured_at.astimezone().strftime("%Y-%m-%d_%H%M%S")
+
+
+@dataclass
+class Config:
+    base_dir: Path
+    db_path: Path
+    media_root: Path
+    plant_id: str
+    camera_device: str
+    input_format: str
+    capture_width: int | None
+    capture_height: int | None
+    resized_width: int
+    analysis_version: str
+    angle: str
+    camera_name: str
+    ffmpeg_bin: str
+    image_upload_url: str
+    image_upload_token: str
+    image_upload_timeout_sec: int
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        base_dir = Path(os.getenv("PROJECT_NAE_HOME", str(Path.home() / "project-nae"))).expanduser()
+        db_path = Path(
+            os.getenv("PROJECT_NAE_DB_PATH", str(base_dir / "db" / "project-nae.sqlite"))
+        ).expanduser()
+        media_root = Path(
+            os.getenv("PROJECT_NAE_MEDIA_ROOT", str(base_dir / "media"))
+        ).expanduser()
+        plant_id = os.getenv("PROJECT_NAE_PLANT_ID", "").strip()
+        camera_device = os.getenv("PROJECT_NAE_CAMERA_DEVICE", "/dev/video0").strip()
+        input_format = os.getenv("PROJECT_NAE_CAMERA_INPUT_FORMAT", "").strip()
+        capture_width = parse_optional_int(os.getenv("PROJECT_NAE_CAPTURE_WIDTH"))
+        capture_height = parse_optional_int(os.getenv("PROJECT_NAE_CAPTURE_HEIGHT"))
+        resized_width = parse_optional_int(os.getenv("PROJECT_NAE_RESIZED_WIDTH")) or 1024
+        analysis_version = os.getenv("PROJECT_NAE_ANALYSIS_VERSION", "usb-camera-v1").strip() or "usb-camera-v1"
+        angle = os.getenv("PROJECT_NAE_CAMERA_ANGLE", "top").strip() or "top"
+        camera_name = os.getenv("PROJECT_NAE_CAMERA_NAME", "pi_cam").strip() or "pi_cam"
+        ffmpeg_bin = os.getenv("PROJECT_NAE_FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg"
+        image_upload_url = os.getenv("PROJECT_NAE_IMAGE_UPLOAD_URL", "").strip()
+        image_upload_token = os.getenv("PROJECT_NAE_IMAGE_UPLOAD_TOKEN", "").strip()
+        image_upload_timeout_sec = parse_optional_int(os.getenv("PROJECT_NAE_IMAGE_UPLOAD_TIMEOUT_SEC")) or 30
+        return cls(
+            base_dir=base_dir,
+            db_path=db_path,
+            media_root=media_root,
+            plant_id=plant_id,
+            camera_device=camera_device,
+            input_format=input_format,
+            capture_width=capture_width,
+            capture_height=capture_height,
+            resized_width=resized_width,
+            analysis_version=analysis_version,
+            angle=angle,
+            camera_name=camera_name,
+            ffmpeg_bin=ffmpeg_bin,
+            image_upload_url=image_upload_url,
+            image_upload_token=image_upload_token,
+            image_upload_timeout_sec=image_upload_timeout_sec,
+        )
+
+    def validate(self) -> None:
+        if not self.plant_id:
+            raise RuntimeError("PROJECT_NAE_PLANT_ID or --plant-id is required")
+        if self.camera_name not in {"pi_cam", "atom_cam"}:
+            raise RuntimeError("camera name must be pi_cam or atom_cam")
+        if self.angle not in {"top", "side"}:
+            raise RuntimeError("angle must be top or side")
+        if self.resized_width <= 0:
+            raise RuntimeError("resized width must be > 0")
+        if self.capture_width is not None and self.capture_width <= 0:
+            raise RuntimeError("capture width must be > 0")
+        if self.capture_height is not None and self.capture_height <= 0:
+            raise RuntimeError("capture height must be > 0")
+        if not shutil.which(self.ffmpeg_bin):
+            raise RuntimeError(f"ffmpeg not found: {self.ffmpeg_bin}")
+        ffprobe_bin = self.ffmpeg_bin.replace("ffmpeg", "ffprobe") if "ffmpeg" in self.ffmpeg_bin else "ffprobe"
+        if not shutil.which(ffprobe_bin):
+            raise RuntimeError(f"ffprobe not found: {ffprobe_bin}")
+        if self.image_upload_url and not self.image_upload_token:
+            raise RuntimeError("PROJECT_NAE_IMAGE_UPLOAD_TOKEN is required when PROJECT_NAE_IMAGE_UPLOAD_URL is set")
+        if self.image_upload_timeout_sec <= 0:
+            raise RuntimeError("image upload timeout must be > 0")
+
+
+def parse_optional_int(raw: str | None) -> int | None:
+    if raw is None or raw.strip() == "":
+        return None
+    return int(raw)
+
+
+def connect_db(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(db_path)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute("PRAGMA synchronous = NORMAL")
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS image_metadata (
+            image_id TEXT PRIMARY KEY,
+            plant_id TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            camera TEXT NOT NULL CHECK (camera IN ('pi_cam', 'atom_cam')),
+            angle TEXT NOT NULL CHECK (angle IN ('top', 'side')),
+            r2_key TEXT,
+            r2_url TEXT,
+            width INTEGER CHECK (width IS NULL OR width > 0),
+            height INTEGER CHECK (height IS NULL OR height > 0),
+            file_size_bytes INTEGER CHECK (file_size_bytes IS NULL OR file_size_bytes >= 0),
+            is_resized INTEGER NOT NULL DEFAULT 0 CHECK (is_resized IN (0, 1)),
+            original_image_id TEXT,
+            analysis_version TEXT,
+            local_path TEXT
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS system_events (
+            event_id TEXT PRIMARY KEY,
+            timestamp TEXT NOT NULL,
+            level TEXT NOT NULL CHECK (level IN ('info', 'warn', 'error', 'critical')),
+            source TEXT NOT NULL CHECK (source IN ('esp32', 'pi', 'worker', 'switchbot', 'openai', 'x_api')),
+            device_id TEXT,
+            plant_id TEXT,
+            event_type TEXT NOT NULL,
+            message TEXT,
+            detail_json TEXT
+        )
+        """
+    )
+    connection.commit()
+    return connection
+
+
+def read_image_dimensions(path: Path, ffmpeg_bin: str) -> tuple[int, int]:
+    ffprobe_bin = ffmpeg_bin.replace("ffmpeg", "ffprobe") if "ffmpeg" in ffmpeg_bin else "ffprobe"
+    result = subprocess.run(
+        [
+            ffprobe_bin,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"ffprobe failed for {path}")
+    raw = result.stdout.strip()
+    if "x" not in raw:
+        raise RuntimeError(f"unexpected ffprobe output for {path}: {raw}")
+    width_raw, height_raw = raw.split("x", 1)
+    return int(width_raw), int(height_raw)
+
+
+def log_system_event(
+    connection: sqlite3.Connection,
+    *,
+    level: str,
+    plant_id: str,
+    event_type: str,
+    message: str,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO system_events (
+            event_id,
+            timestamp,
+            level,
+            source,
+            device_id,
+            plant_id,
+            event_type,
+            message,
+            detail_json
+        ) VALUES (?, ?, ?, 'pi', NULL, ?, ?, ?, ?)
+        """,
+        (
+            str(uuid.uuid4()),
+            utc_now(),
+            level,
+            plant_id,
+            event_type,
+            message,
+            json.dumps(detail, ensure_ascii=False) if detail is not None else None,
+        ),
+    )
+
+
+def run_ffmpeg(command: list[str]) -> None:
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "ffmpeg command failed")
+
+
+def capture_original(config: Config, output_path: Path) -> None:
+    command = [
+        config.ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "video4linux2",
+    ]
+    if config.input_format:
+        command.extend(["-input_format", config.input_format])
+    if config.capture_width and config.capture_height:
+        command.extend(["-video_size", f"{config.capture_width}x{config.capture_height}"])
+    command.extend(
+        [
+            "-i",
+            config.camera_device,
+            "-frames:v",
+            "1",
+            str(output_path),
+        ]
+    )
+    run_ffmpeg(command)
+
+
+def create_resized(config: Config, original_path: Path, resized_path: Path) -> None:
+    scale_filter = f"scale=min({config.resized_width}\\,iw):-2"
+    command = [
+        config.ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(original_path),
+        "-vf",
+        scale_filter,
+        str(resized_path),
+    ]
+    run_ffmpeg(command)
+
+
+def build_r2_key(plant_id: str, angle: str, stamp: str) -> str:
+    return f"images/{plant_id}/{angle}/{stamp}_resized.jpg"
+
+
+def upload_resized_image(
+    config: Config,
+    *,
+    image_path: Path,
+    plant_id: str,
+    camera: str,
+    angle: str,
+    captured_at: str,
+    r2_key: str,
+) -> tuple[str, str]:
+    if not config.image_upload_url:
+        raise RuntimeError("image upload url not configured")
+
+    request = urllib.request.Request(
+        config.image_upload_url,
+        data=image_path.read_bytes(),
+        headers={
+            "Content-Type": "image/jpeg",
+            "Authorization": f"Bearer {config.image_upload_token}",
+            "x-project-nae-plant-id": plant_id,
+            "x-project-nae-camera": camera,
+            "x-project-nae-angle": angle,
+            "x-project-nae-captured-at": captured_at,
+            "x-project-nae-r2-key": r2_key,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=config.image_upload_timeout_sec) as response:
+        body = json.loads(response.read().decode("utf-8"))
+
+    response_r2_key = str(body.get("r2Key") or "").strip()
+    response_r2_url = str(body.get("r2Url") or "").strip()
+    if not response_r2_key or not response_r2_url:
+        raise RuntimeError("image upload response missing r2Key or r2Url")
+    return response_r2_key, response_r2_url
+
+
+def insert_image_row(
+    connection: sqlite3.Connection,
+    *,
+    image_id: str,
+    plant_id: str,
+    timestamp: str,
+    camera: str,
+    angle: str,
+    width: int,
+    height: int,
+    file_size_bytes: int,
+    is_resized: bool,
+    original_image_id: str | None,
+    analysis_version: str,
+    local_path: Path,
+    r2_key: str | None,
+    r2_url: str | None,
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO image_metadata (
+            image_id,
+            plant_id,
+            timestamp,
+            camera,
+            angle,
+            r2_key,
+            r2_url,
+            width,
+            height,
+            file_size_bytes,
+            is_resized,
+            original_image_id,
+            analysis_version,
+            local_path
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            image_id,
+            plant_id,
+            timestamp,
+            camera,
+            angle,
+            r2_key,
+            r2_url,
+            width,
+            height,
+            file_size_bytes,
+            1 if is_resized else 0,
+            original_image_id,
+            analysis_version,
+            str(local_path),
+        ),
+    )
+
+
+def parse_args(config: Config) -> Config:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plant-id", default=config.plant_id)
+    parser.add_argument("--camera-device", default=config.camera_device)
+    parser.add_argument("--input-format", default=config.input_format)
+    parser.add_argument("--capture-width", type=int, default=config.capture_width)
+    parser.add_argument("--capture-height", type=int, default=config.capture_height)
+    parser.add_argument("--resized-width", type=int, default=config.resized_width)
+    parser.add_argument("--analysis-version", default=config.analysis_version)
+    parser.add_argument("--angle", default=config.angle)
+    parser.add_argument("--camera-name", default=config.camera_name)
+    parser.add_argument("--ffmpeg-bin", default=config.ffmpeg_bin)
+    parser.add_argument("--image-upload-url", default=config.image_upload_url)
+    parser.add_argument("--image-upload-timeout-sec", type=int, default=config.image_upload_timeout_sec)
+    args = parser.parse_args()
+
+    config.plant_id = args.plant_id.strip()
+    config.camera_device = args.camera_device
+    config.input_format = args.input_format.strip()
+    config.capture_width = args.capture_width
+    config.capture_height = args.capture_height
+    config.resized_width = args.resized_width
+    config.analysis_version = args.analysis_version.strip() or config.analysis_version
+    config.angle = args.angle.strip()
+    config.camera_name = args.camera_name.strip()
+    config.ffmpeg_bin = args.ffmpeg_bin.strip()
+    config.image_upload_url = args.image_upload_url.strip()
+    config.image_upload_timeout_sec = args.image_upload_timeout_sec
+    return config
+
+
+def main() -> int:
+    config = parse_args(Config.from_env())
+
+    try:
+        config.validate()
+    except Exception as error:
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    captured_at = datetime.now(timezone.utc).replace(microsecond=0)
+    timestamp = captured_at.isoformat().replace("+00:00", "Z")
+    stamp = local_capture_stamp(captured_at)
+
+    image_dir = config.media_root / "images" / config.plant_id / config.angle
+    image_dir.mkdir(parents=True, exist_ok=True)
+    original_path = image_dir / f"{stamp}_original.jpg"
+    resized_path = image_dir / f"{stamp}_resized.jpg"
+
+    connection = connect_db(config.db_path)
+    try:
+        capture_original(config, original_path)
+        create_resized(config, original_path, resized_path)
+
+        original_width, original_height = read_image_dimensions(original_path, config.ffmpeg_bin)
+        resized_width, resized_height = read_image_dimensions(resized_path, config.ffmpeg_bin)
+        original_size = original_path.stat().st_size
+        resized_size = resized_path.stat().st_size
+
+        original_image_id = str(uuid.uuid4())
+        resized_image_id = str(uuid.uuid4())
+        resized_r2_key: str | None = None
+        resized_r2_url: str | None = None
+
+        if config.image_upload_url:
+            try:
+                resized_r2_key, resized_r2_url = upload_resized_image(
+                    config,
+                    image_path=resized_path,
+                    plant_id=config.plant_id,
+                    camera=config.camera_name,
+                    angle=config.angle,
+                    captured_at=timestamp,
+                    r2_key=build_r2_key(config.plant_id, config.angle, stamp),
+                )
+                log_system_event(
+                    connection,
+                    level="info",
+                    plant_id=config.plant_id,
+                    event_type="image_uploaded_r2",
+                    message="Resized image uploaded to Cloudflare R2",
+                    detail={
+                        "camera": config.camera_name,
+                        "angle": config.angle,
+                        "r2Key": resized_r2_key,
+                        "r2Url": resized_r2_url,
+                        "localPath": str(resized_path),
+                    },
+                )
+            except urllib.error.HTTPError as error:
+                log_system_event(
+                    connection,
+                    level="error",
+                    plant_id=config.plant_id,
+                    event_type="image_upload_failed",
+                    message="Cloudflare R2 upload failed",
+                    detail={
+                        "camera": config.camera_name,
+                        "angle": config.angle,
+                        "status": error.code,
+                        "detail": error.read().decode("utf-8", errors="replace"),
+                        "localPath": str(resized_path),
+                    },
+                )
+            except Exception as error:
+                log_system_event(
+                    connection,
+                    level="error",
+                    plant_id=config.plant_id,
+                    event_type="image_upload_failed",
+                    message="Cloudflare R2 upload failed",
+                    detail={
+                        "camera": config.camera_name,
+                        "angle": config.angle,
+                        "error": str(error),
+                        "localPath": str(resized_path),
+                    },
+                )
+
+        insert_image_row(
+            connection,
+            image_id=original_image_id,
+            plant_id=config.plant_id,
+            timestamp=timestamp,
+            camera=config.camera_name,
+            angle=config.angle,
+            width=original_width,
+            height=original_height,
+            file_size_bytes=original_size,
+            is_resized=False,
+            original_image_id=None,
+            analysis_version=config.analysis_version,
+            local_path=original_path,
+            r2_key=None,
+            r2_url=None,
+        )
+        insert_image_row(
+            connection,
+            image_id=resized_image_id,
+            plant_id=config.plant_id,
+            timestamp=timestamp,
+            camera=config.camera_name,
+            angle=config.angle,
+            width=resized_width,
+            height=resized_height,
+            file_size_bytes=resized_size,
+            is_resized=True,
+            original_image_id=original_image_id,
+            analysis_version=config.analysis_version,
+            local_path=resized_path,
+            r2_key=resized_r2_key,
+            r2_url=resized_r2_url,
+        )
+
+        log_system_event(
+            connection,
+            level="info",
+            plant_id=config.plant_id,
+            event_type="image_captured",
+            message="USB camera frame captured and recorded locally",
+            detail={
+                "camera": config.camera_name,
+                "angle": config.angle,
+                "cameraDevice": config.camera_device,
+                "originalPath": str(original_path),
+                "resizedPath": str(resized_path),
+            },
+        )
+        connection.commit()
+    except Exception as error:
+        connection.rollback()
+        detail = {
+            "camera": config.camera_name,
+            "angle": config.angle,
+            "cameraDevice": config.camera_device,
+            "originalPath": str(original_path),
+            "resizedPath": str(resized_path),
+            "error": str(error),
+        }
+        log_system_event(
+            connection,
+            level="error",
+            plant_id=config.plant_id,
+            event_type="image_capture_failed",
+            message="USB camera capture failed",
+            detail=detail,
+        )
+        connection.commit()
+        print(json.dumps({"ok": False, "error": str(error), "detail": detail}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    finally:
+        connection.close()
+
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "capturedAt": timestamp,
+                "plantId": config.plant_id,
+                "camera": config.camera_name,
+                "angle": config.angle,
+                "originalImageId": original_image_id,
+                "resizedImageId": resized_image_id,
+                "originalPath": str(original_path),
+                "resizedPath": str(resized_path),
+                "r2Key": resized_r2_key,
+                "r2Url": resized_r2_url,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

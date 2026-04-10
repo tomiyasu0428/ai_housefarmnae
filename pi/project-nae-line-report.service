@@ -1,0 +1,9 @@
+[Unit]
+Description=Project Nae LINE status report sender
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/project-nae/config/line-report.env
+ExecStart=/usr/bin/python3 %h/project-nae/services/send_line_report.py

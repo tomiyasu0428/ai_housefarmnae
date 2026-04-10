@@ -1,0 +1,24 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "project-nae-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-08",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "vars": {
+    "PROJECT_NAME": "project-nae",
+    "FORWARD_TIMEOUT_MS": "8000",
+    "IMAGE_PUBLIC_BASE_URL": "https://pub-PLACEHOLDER.r2.dev"
+  },
+  "r2_buckets": [
+    {
+      "binding": "MEDIA_BUCKET",
+      "bucket_name": "project-nae"
+    }
+  ]
+}

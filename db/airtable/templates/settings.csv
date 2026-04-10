@@ -1,0 +1,7 @@
+key,value,description
+moisture_threshold,30,Watering trigger threshold for soil moisture percentage
+max_watering_sec,30,Maximum watering duration per run in seconds
+min_interval_min,60,Minimum minutes between watering events
+max_daily_watering,6,Maximum watering events allowed per day
+phase,Phase1,Current Nae operating phase
+posting_language_toggle,JP,Next post language toggle

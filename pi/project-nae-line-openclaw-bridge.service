@@ -1,0 +1,11 @@
+[Unit]
+Description=Project Nae LINE to OpenClaw command bridge
+After=network-online.target project-nae-line-webhook.service openclaw-gateway.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/project-nae
+EnvironmentFile=-%h/project-nae/config/line-webhook.env
+EnvironmentFile=-%h/project-nae/config/line-report.env
+ExecStart=/usr/bin/python3 %h/project-nae/services/process_line_openclaw_commands.py

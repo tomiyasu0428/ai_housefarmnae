@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Project Nae daily summary refresh and Airtable sync
+
+[Timer]
+OnCalendar=*-*-* 00:20:00
+Persistent=true
+Unit=project-nae-daily-summary-sync.service
+
+[Install]
+WantedBy=timers.target

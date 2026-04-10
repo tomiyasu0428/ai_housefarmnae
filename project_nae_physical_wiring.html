@@ -1,0 +1,224 @@
+
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; margin: 0 0 8px; font-size: 12px; color: var(--color-text-secondary); }
+  .legend-item { display: flex; align-items: center; gap: 5px; }
+  .legend-line { width: 24px; height: 3px; border-radius: 2px; }
+  .info-panel { background: var(--color-background-secondary); border-radius: var(--border-radius-md); padding: 12px 16px; margin-top: 8px; font-size: 13px; color: var(--color-text-secondary); line-height: 1.6; min-height: 60px; transition: all 0.2s; }
+  .info-panel strong { color: var(--color-text-primary); font-weight: 500; }
+</style>
+
+<div class="legend">
+  <div class="legend-item"><div class="legend-line" style="background:#E24B4A"></div>5V power</div>
+  <div class="legend-item"><div class="legend-line" style="background:#378ADD"></div>Signal / data</div>
+  <div class="legend-item"><div class="legend-line" style="background:#1D9E75"></div>Water line</div>
+  <div class="legend-item"><div class="legend-line" style="background:#BA7517"></div>USB / network</div>
+  <div class="legend-item"><div class="legend-line" style="background:#888780;border-top:2px dashed #888780;height:0"></div>Wireless</div>
+</div>
+
+<svg width="100%" viewBox="0 0 680 620" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M2 1L8 5L2 9" fill="none" stroke="#1D9E75" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <!-- ===== POWER SOURCE (USB adapter) ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('usb')">
+    <rect x="40" y="24" width="120" height="44" rx="8" fill="var(--color-background-secondary)" stroke="var(--color-border-secondary)" stroke-width="0.5"/>
+    <text class="th" x="100" y="42" text-anchor="middle" dominant-baseline="central" fill="var(--color-text-primary)" font-size="14" font-weight="500">USB 5V adapter</text>
+  </g>
+
+  <!-- ===== ESP32 ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('esp32')">
+    <rect x="40" y="120" width="160" height="56" rx="8" fill="#E6F1FB" stroke="#378ADD" stroke-width="0.5"/>
+    <text x="120" y="140" text-anchor="middle" dominant-baseline="central" fill="#0C447C" font-size="14" font-weight="500">ESP32</text>
+    <text x="120" y="158" text-anchor="middle" dominant-baseline="central" fill="#185FA5" font-size="12">Soil + light sensors</text>
+  </g>
+
+  <!-- Power: USB → ESP32 -->
+  <line x1="100" y1="68" x2="100" y2="118" stroke="#E24B4A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="108" y="96" fill="#E24B4A" font-size="11">5V</text>
+
+  <!-- ===== SOIL MOISTURE SENSOR ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('soil')">
+    <rect x="260" y="80" width="140" height="44" rx="8" fill="#EAF3DE" stroke="#639922" stroke-width="0.5"/>
+    <text x="330" y="98" text-anchor="middle" dominant-baseline="central" fill="#27500A" font-size="14" font-weight="500">Soil moisture</text>
+    <text x="330" y="112" text-anchor="middle" dominant-baseline="central" fill="#3B6D11" font-size="11">Analog → GPIO36</text>
+  </g>
+  <!-- Signal: Soil → ESP32 -->
+  <line x1="260" y1="102" x2="202" y2="136" stroke="#378ADD" stroke-width="1" marker-end="url(#arrow)"/>
+
+  <!-- ===== BH1750 LIGHT SENSOR ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('light')">
+    <rect x="260" y="140" width="140" height="44" rx="8" fill="#EAF3DE" stroke="#639922" stroke-width="0.5"/>
+    <text x="330" y="158" text-anchor="middle" dominant-baseline="central" fill="#27500A" font-size="14" font-weight="500">BH1750 light</text>
+    <text x="330" y="172" text-anchor="middle" dominant-baseline="central" fill="#3B6D11" font-size="11">I2C → SDA/SCL</text>
+  </g>
+  <!-- Signal: Light → ESP32 -->
+  <line x1="260" y1="162" x2="202" y2="148" stroke="#378ADD" stroke-width="1" marker-end="url(#arrow)"/>
+
+  <!-- ===== SWITCHBOT PLUG MINI ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('relay')">
+    <rect x="40" y="220" width="160" height="56" rx="8" fill="#FAECE7" stroke="#D85A30" stroke-width="0.5"/>
+    <text x="120" y="240" text-anchor="middle" dominant-baseline="central" fill="#4A1B0C" font-size="14" font-weight="500">SwitchBot Plug Mini</text>
+    <text x="120" y="258" text-anchor="middle" dominant-baseline="central" fill="#993C1D" font-size="12">Pump power ON/OFF</text>
+  </g>
+  <!-- Wireless: Raspi / SwitchBot API → Plug Mini -->
+  <path d="M338 248 L202 248" fill="none" stroke="#888780" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="230" y="240" fill="#888780" font-size="10">SwitchBot API</text>
+  <!-- Power: USB adapter → Plug Mini controlled power -->
+  <line x1="80" y1="68" x2="80" y2="218" stroke="#E24B4A" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+  <!-- ===== WATER PUMP ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('pump')">
+    <rect x="40" y="320" width="160" height="56" rx="8" fill="#FAECE7" stroke="#D85A30" stroke-width="0.5"/>
+    <text x="120" y="340" text-anchor="middle" dominant-baseline="central" fill="#4A1B0C" font-size="14" font-weight="500">USB water pump</text>
+    <text x="120" y="358" text-anchor="middle" dominant-baseline="central" fill="#993C1D" font-size="12">Submersible</text>
+  </g>
+  <!-- Power: Plug Mini → USB pump -->
+  <line x1="120" y1="278" x2="120" y2="318" stroke="#E24B4A" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="128" y="300" fill="#E24B4A" font-size="11">USB switched</text>
+
+  <!-- ===== WATER TANK ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('tank')">
+    <rect x="40" y="420" width="100" height="50" rx="8" fill="#E1F5EE" stroke="#1D9E75" stroke-width="0.5"/>
+    <text x="90" y="445" text-anchor="middle" dominant-baseline="central" fill="#04342C" font-size="14" font-weight="500">Water tank</text>
+  </g>
+  <!-- Water: Tank → Pump (hose) -->
+  <path d="M90 420 L90 378" fill="none" stroke="#1D9E75" stroke-width="2.5" stroke-linecap="round" marker-end="url(#arrow-green)"/>
+
+  <!-- ===== PLANT / PLANTER ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('plant')">
+    <rect x="180" y="420" width="120" height="50" rx="8" fill="#EAF3DE" stroke="#639922" stroke-width="1"/>
+    <text x="240" y="440" text-anchor="middle" dominant-baseline="central" fill="#173404" font-size="14" font-weight="500">Plant</text>
+    <text x="240" y="456" text-anchor="middle" dominant-baseline="central" fill="#3B6D11" font-size="11">Basil → Tomato</text>
+  </g>
+  <!-- Water: Pump → Plant (hose) -->
+  <path d="M202 348 L240 348 L240 418" fill="none" stroke="#1D9E75" stroke-width="2.5" stroke-linecap="round" marker-end="url(#arrow-green)"/>
+  <text x="248" y="390" fill="#1D9E75" font-size="11">Hose</text>
+
+  <!-- ===== Soil sensor probe in plant ===== -->
+  <path d="M300 445 L330 445 L380 130" fill="none" stroke="#378ADD" stroke-width="0.8" stroke-dasharray="3 3"/>
+  <text x="360" y="300" fill="#378ADD" font-size="10" transform="rotate(-74,360,300)">Probe in soil</text>
+
+  <!-- ===== SWITCHBOT TEMP/HUMIDITY ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('switchbot')">
+    <rect x="440" y="80" width="160" height="56" rx="8" fill="#FAEEDA" stroke="#BA7517" stroke-width="0.5"/>
+    <text x="520" y="100" text-anchor="middle" dominant-baseline="central" fill="#412402" font-size="14" font-weight="500">SwitchBot meter</text>
+    <text x="520" y="118" text-anchor="middle" dominant-baseline="central" fill="#854F0B" font-size="12">Temp/humidity + Hub Mini</text>
+  </g>
+  <!-- Wireless: SwitchBot → Raspi (via Hub Mini / SwitchBot API) -->
+  <path d="M520 138 L520 198 L480 198" fill="none" stroke="#888780" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="528" y="174" fill="#888780" font-size="10">Hub Mini → API</text>
+
+  <!-- ===== RASPBERRY PI 5 ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('raspi')">
+    <rect x="340" y="220" width="180" height="56" rx="8" fill="#EEEDFE" stroke="#7F77DD" stroke-width="0.5"/>
+    <text x="430" y="240" text-anchor="middle" dominant-baseline="central" fill="#26215C" font-size="14" font-weight="500">Raspberry Pi 5</text>
+    <text x="430" y="258" text-anchor="middle" dominant-baseline="central" fill="#534AB7" font-size="12">Local hub + camera</text>
+  </g>
+
+  <!-- USB: Raspi power -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('raspi_power')">
+    <rect x="560" y="228" width="100" height="36" rx="6" fill="var(--color-background-secondary)" stroke="var(--color-border-secondary)" stroke-width="0.5"/>
+    <text x="610" y="246" text-anchor="middle" dominant-baseline="central" fill="var(--color-text-secondary)" font-size="12">USB-C 27W</text>
+  </g>
+  <line x1="558" y1="248" x2="522" y2="248" stroke="#E24B4A" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- WiFi: ESP32 → Raspi -->
+  <path d="M202 148 L270 210 L338 248" fill="none" stroke="#888780" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="248" y="236" fill="#888780" font-size="10">WiFi / HTTP</text>
+
+  <!-- ===== PI CAMERA ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('picam')">
+    <rect x="340" y="320" width="140" height="56" rx="8" fill="#EEEDFE" stroke="#7F77DD" stroke-width="0.5"/>
+    <text x="410" y="340" text-anchor="middle" dominant-baseline="central" fill="#26215C" font-size="14" font-weight="500">Pi Camera</text>
+    <text x="410" y="358" text-anchor="middle" dominant-baseline="central" fill="#534AB7" font-size="12">Top-down 15-20cm</text>
+  </g>
+  <!-- CSI cable: Pi Camera → Raspi -->
+  <line x1="410" y1="318" x2="410" y2="278" stroke="#BA7517" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="418" y="300" fill="#BA7517" font-size="10">CSI</text>
+
+  <!-- ===== ATOM CAM ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('atom')">
+    <rect x="500" y="320" width="140" height="56" rx="8" fill="#FAEEDA" stroke="#BA7517" stroke-width="0.5"/>
+    <text x="570" y="340" text-anchor="middle" dominant-baseline="central" fill="#412402" font-size="14" font-weight="500">ATOM Cam</text>
+    <text x="570" y="358" text-anchor="middle" dominant-baseline="central" fill="#854F0B" font-size="12">Side view RTSP</text>
+  </g>
+  <!-- RTSP: ATOM → Raspi -->
+  <path d="M540 320 L500 278" fill="none" stroke="#BA7517" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="528" y="296" fill="#BA7517" font-size="10">RTSP</text>
+
+  <!-- ===== CLOUD (Cloudflare Workers) ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('cloud')">
+    <rect x="340" y="420" width="180" height="56" rx="8" fill="var(--color-background-secondary)" stroke="var(--color-border-primary)" stroke-width="0.5"/>
+    <text x="430" y="440" text-anchor="middle" dominant-baseline="central" fill="var(--color-text-primary)" font-size="14" font-weight="500">Cloudflare Workers</text>
+    <text x="430" y="458" text-anchor="middle" dominant-baseline="central" fill="var(--color-text-secondary)" font-size="12">D1 + R2 + AI API</text>
+  </g>
+  <!-- WiFi: Raspi → Cloud -->
+  <path d="M430 278 L430 418" fill="none" stroke="#888780" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="438" y="370" fill="#888780" font-size="10">HTTPS</text>
+
+  <!-- ===== LED GROW LIGHT ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('led')">
+    <rect x="180" y="520" width="140" height="44" rx="8" fill="#FAEEDA" stroke="#BA7517" stroke-width="0.5"/>
+    <text x="250" y="538" text-anchor="middle" dominant-baseline="central" fill="#412402" font-size="14" font-weight="500">LED grow light</text>
+    <text x="250" y="552" text-anchor="middle" dominant-baseline="central" fill="#854F0B" font-size="11">Light + waste heat</text>
+  </g>
+  <!-- Light hitting plant -->
+  <path d="M250 520 L250 472" fill="none" stroke="#BA7517" stroke-width="1" stroke-dasharray="3 2"/>
+  <text x="258" y="498" fill="#BA7517" font-size="10">Light ↓</text>
+
+  <!-- ===== PANEL HEATER ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('heater')">
+    <rect x="40" y="520" width="120" height="44" rx="8" fill="#FCEBEB" stroke="#E24B4A" stroke-width="0.5"/>
+    <text x="100" y="538" text-anchor="middle" dominant-baseline="central" fill="#501313" font-size="14" font-weight="500">Panel heater</text>
+    <text x="100" y="552" text-anchor="middle" dominant-baseline="central" fill="#A32D2D" font-size="11">Reptile type</text>
+  </g>
+
+  <!-- ===== GROW TENT ===== -->
+  <rect x="20" y="400" width="310" height="185" rx="16" fill="none" stroke="var(--color-border-secondary)" stroke-width="1" stroke-dasharray="6 4"/>
+  <text x="175" y="580" text-anchor="middle" fill="var(--color-text-tertiary)" font-size="11">Grow tent 60×60×120cm</text>
+
+  <!-- ===== LINE BOT / X API ===== -->
+  <g class="node" style="cursor:pointer" onclick="showInfo('output')">
+    <rect x="540" y="434" width="120" height="36" rx="6" fill="var(--color-background-secondary)" stroke="var(--color-border-secondary)" stroke-width="0.5"/>
+    <text x="600" y="452" text-anchor="middle" dominant-baseline="central" fill="var(--color-text-secondary)" font-size="12">LINE + X + Nae</text>
+  </g>
+  <line x1="522" y1="448" x2="538" y2="448" stroke="#888780" stroke-width="1" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+
+</svg>
+
+<div class="info-panel" id="info-panel">
+  <strong>Click any component</strong> to see wiring details, pin connections, and how it fits into the system.
+</div>
+
+<script>
+const info = {
+  usb: `<strong>USB 5V power adapter</strong> — USB水中ポンプの電源。SwitchBot Plug Miniに挿して、Plug MiniのON/OFFでポンプを動かす。ESP32は別途USB給電する。`,
+  esp32: `<strong>ESP32 DevKit</strong> — 直接配線が必要なセンサー用マイコン。GPIO36(ADC)で土壌水分センサーのアナログ値を読み取り、I2C(GPIO21=SDA, GPIO22=SCL)でBH1750光センサーと通信。WiFi経由でRaspberry Piにセンサーデータを送信(HTTP POST)。ポンプ制御は担当しない。`,
+  soil: `<strong>土壌水分センサー</strong> — WayinTopキット付属。プローブを土壌に差し、アナログ出力をESP32のGPIO36(ADC1_CH0)に接続。VCC→3.3V、GND→GND。乾燥=高い値、湿潤=低い値。`,
+  light: `<strong>BH1750 照度センサー</strong> — I2Cデジタルセンサー。VCC→3.3V、GND→GND、SDA→GPIO21、SCL→GPIO22。ルクス値を直接取得できるのでADC変換不要。`,
+  relay: `<strong>SwitchBot Plug Mini</strong> — USB水中ポンプ用のUSB電源アダプタを挿し、SwitchBot API経由でON/OFFする。最大ON時間、最小間隔、1日最大回数はRaspberry Pi / OpenClaw側で強制する。`,
+  pump: `<strong>USB水中ポンプ</strong> — 水タンクに沈めて使用。SwitchBot Plug Mini経由でUSB電源のON/OFFだけで動作。付属のシリコンホースで植物まで水を送る。流量キャリブレーションはPhase 1で実施。`,
+  tank: `<strong>給水タンク</strong> — ポンプを沈める水源。グロウテント内または隣に設置。水位センサーは初期段階では省略（目視確認）。`,
+  plant: `<strong>栽培プランター</strong> — 初回はスイートバジル(Eric Carleキット)、本番はミニトマト。土壌水分センサーのプローブが刺さっている。上からPi Camera、横からATOM Camで撮影。`,
+  switchbot: `<strong>SwitchBot 温湿度センサー + Hub Mini</strong> — 温度・湿度をSwitchBot側で取得し、Hub Mini / SwitchBot API経由でRaspberry Piが読み取る。ESP32とは独立した通信経路。`,
+  raspi: `<strong>Raspberry Pi 5</strong> — ローカルハブ。①Pi Cameraで定期撮影(cron)→OpenCV前処理→R2アップロード ②ATOM CamからRTSP経由で画像取得 ③ESP32/SwitchBotからのデータをSQLiteへ記録 ④SwitchBot Plug MiniでUSBポンプを短時間ON/OFF ⑤オフライン時はローカルルールベースで最低限の判断(サバイバルモード)`,
+  raspi_power: `<strong>Raspberry Pi 電源</strong> — USB-C 27W(5V/5A)の専用電源。ESP32やポンプとは別系統の電源で供給。`,
+  picam: `<strong>Raspberry Pi Camera</strong> — CSIケーブルでPi 5に直結。トップダウン(真上15〜20cm)で設置。30分〜1時間間隔で撮影。葉面積計測、色変化分析(RGB/HSV)、発芽検出、土壌表面の湿り具合をOpenCVで前処理。`,
+  atom: `<strong>ATOM Cam</strong> — サイドビュー(斜め横30〜50cm)で設置。WiFi接続、RTSP対応でRaspberry Piがプログラマティックに画像取得可能。タイムラプス(5〜15分間隔)。暗視機能あり。microSDにも録画。`,
+  cloud: `<strong>Cloudflare Workers</strong> — 外部Webhook受信と公開HTTPS入口。V1では高頻度ログと実機制御はRaspberry Pi側に寄せ、WorkersはLINE連携、R2画像保存、Airtable同期などの補助に絞る。`,
+  led: `<strong>LED植物育成ライト</strong> — グロウテント内の光源。廃熱が副次的な暖房としても機能。BH1750で照度モニタリング。将来的にはスマートプラグ追加でAI制御も可能。`,
+  heater: `<strong>爬虫類用パネルヒーター</strong> — 北海道の冬季対策のバックアップ暖房。グロウテント内の底面または側面に設置。SwitchBotで温度モニタリング。`,
+  output: `<strong>外部サービス連携</strong> — LINE Bot(Hiroki通知・操作)、X API(ナエの自動投稿 日英交互)、Remotion(動画自動生成)。すべてCloudflare Workers経由。`
+};
+
+function showInfo(key) {
+  document.getElementById('info-panel').innerHTML = info[key] || '';
+}
+</script>

@@ -1,0 +1,12 @@
+[Unit]
+Description=Project Nae approved watering executor
+After=network-online.target project-nae-line-webhook.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/project-nae
+EnvironmentFile=-%h/project-nae/config/line-webhook.env
+EnvironmentFile=-%h/project-nae/config/switchbot-capture.env
+EnvironmentFile=%h/project-nae/config/agent-cycle.env
+ExecStart=/usr/bin/python3 %h/project-nae/services/run_watering_agent_cycle.py --skip-decide

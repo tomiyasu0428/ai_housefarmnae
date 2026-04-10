@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Project Nae LINE to OpenClaw command bridge frequently
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30s
+AccuracySec=5s
+Unit=project-nae-line-openclaw-bridge.service
+
+[Install]
+WantedBy=timers.target

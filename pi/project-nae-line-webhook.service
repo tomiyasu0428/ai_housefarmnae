@@ -1,0 +1,16 @@
+[Unit]
+Description=Project Nae LINE webhook receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/project-nae
+EnvironmentFile=%h/project-nae/config/line-webhook.env
+EnvironmentFile=-%h/project-nae/config/switchbot-capture.env
+ExecStart=/usr/bin/python3 %h/project-nae/services/line_webhook_receiver.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

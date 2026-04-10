@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Project Nae watering agent cycle every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:10:00
+Persistent=true
+Unit=project-nae-agent-cycle.service
+
+[Install]
+WantedBy=timers.target
