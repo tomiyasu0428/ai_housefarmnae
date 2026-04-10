@@ -73,6 +73,9 @@
   - `openclaw agent --agent main` にLINE返信生成を依頼
   - LINE pushで返答し、commandを completed / failed に更新
   - webhook receiverとは分離し、LINE webhook応答遅延や重複配送を避ける
+- LINE受信時の既定 `plant_id` を `PROJECT_NAE_PLANT_ID` から読むように変更
+  - Pi本番では `PROJECT_NAE_PLANT_ID=basil-001` を設定
+  - LINE質問が `default` ではなく、バジルの画像・grow log文脈を読むように修正
 - `scripts/list_project_docs.py` は `skills/` を設計文書索引の対象外に変更
 - Pi 側にAirtable同期を追加
   - `sync_airtable_records.py`
@@ -138,6 +141,7 @@
   - service は `line-webhook.env` と `line-report.env` の両方を読む
   - 実LINE送信用の `LINE_CHANNEL_ACCESS_TOKEN` / `PROJECT_NAE_LINE_RECIPIENT_ID` は既存の `line-report.env` を利用
   - timer は30秒間隔で pending command を処理
+- Pi 実機の `line-webhook.env` に `PROJECT_NAE_PLANT_ID=basil-001` を設定
 - `pi/agent-cycle.env.example`
   - `PROJECT_NAE_AGENT_BASE_URL`
   - `PROJECT_NAE_AGENT_TIMEOUT_SEC`
@@ -198,6 +202,10 @@
   - pending command が0件であることを確認
   - `project-nae-line-openclaw-bridge.timer` を `enabled` / `active` に変更
   - 手動実行で `claimed=0` を確認
+- Raspberry Pi 実機でバジル開始前文脈を記録
+  - `grow_logs` に「栽培開始前。これからバジルの種まきを行う予定」を `plant_id=basil-001` で追加
+  - `get_latest_state("basil-001")` で画像あり、センサーなし、pending decisionなしを確認
+  - 通常SSH `ssh tomiyasu16@raspberrypi.local` が通るように host key を登録し直した
 - `python3 -m py_compile pi/capture_usb_camera.py pi/send_line_report.py pi/line_webhook_receiver.py`
 - `python -m py_compile pi/process_line_openclaw_commands.py pi/line_webhook_receiver.py`
 - `python3 -m py_compile pi/capture_sensor_reading.py pi/send_line_report.py pi/line_webhook_receiver.py`

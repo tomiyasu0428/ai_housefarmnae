@@ -46,6 +46,7 @@ class Config:
         self.db_path = Path(
             os.getenv("PROJECT_NAE_DB_PATH", str(base_dir / "db" / "project-nae.sqlite"))
         ).expanduser()
+        self.plant_id = os.getenv("PROJECT_NAE_PLANT_ID", "default").strip() or "default"
         self.media_root = Path(
             os.getenv("PROJECT_NAE_MEDIA_ROOT", str(base_dir / "media"))
         ).expanduser()
@@ -622,7 +623,7 @@ def route_line_event(
     plant_id = (
         confirmation_result.get("plantId")
         if isinstance(confirmation_result, dict) and confirmation_result.get("plantId")
-        else "default"
+        else CONFIG.plant_id
     )
     payload = {
         "classifierVersion": classification["classifierVersion"],
