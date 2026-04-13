@@ -11,9 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,6 +54,11 @@ class Config:
     confirm_dry_run: bool
     execute_dry_run: bool
     max_execute_per_run: int
+    openclaw_assessment_enabled: bool
+    openclaw_bin: str
+    openclaw_agent: str
+    openclaw_timeout_sec: int
+    openclaw_max_chars: int
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -67,6 +75,11 @@ class Config:
             confirm_dry_run=env_bool("PROJECT_NAE_AGENT_CONFIRM_DRY_RUN", False),
             execute_dry_run=env_bool("PROJECT_NAE_AGENT_EXECUTE_DRY_RUN", False),
             max_execute_per_run=int(os.getenv("PROJECT_NAE_AGENT_MAX_EXECUTE_PER_RUN", "3")),
+            openclaw_assessment_enabled=env_bool("PROJECT_NAE_AGENT_OPENCLAW_ASSESSMENT", True),
+            openclaw_bin=os.getenv("PROJECT_NAE_OPENCLAW_BIN", "openclaw").strip() or "openclaw",
+            openclaw_agent=os.getenv("PROJECT_NAE_OPENCLAW_AGENT", "main").strip() or "main",
+            openclaw_timeout_sec=int(os.getenv("PROJECT_NAE_OPENCLAW_TIMEOUT_SEC", "180")),
+            openclaw_max_chars=int(os.getenv("PROJECT_NAE_OPENCLAW_ASSESSMENT_MAX_CHARS", "6000")),
         )
 
     def validate(self) -> None:
@@ -78,6 +91,10 @@ class Config:
             raise RuntimeError("PROJECT_NAE_AGENT_TIMEOUT_SEC must be > 0")
         if self.max_execute_per_run <= 0:
             raise RuntimeError("PROJECT_NAE_AGENT_MAX_EXECUTE_PER_RUN must be > 0")
+        if self.openclaw_timeout_sec <= 0:
+            raise RuntimeError("PROJECT_NAE_OPENCLAW_TIMEOUT_SEC must be > 0")
+        if self.openclaw_max_chars <= 0:
+            raise RuntimeError("PROJECT_NAE_OPENCLAW_ASSESSMENT_MAX_CHARS must be > 0")
 
 
 def connect_db(config: Config) -> sqlite3.Connection:
@@ -132,6 +149,215 @@ def http_json(
     if not isinstance(response_payload, dict):
         raise RuntimeError(f"{path} returned non-object JSON")
     return response_payload
+
+
+def fetch_latest_state(config: Config) -> dict[str, Any]:
+    query = urllib.parse.urlencode({"plantId": config.plant_id})
+    response = http_json(config, f"/api/agent/state/latest?{query}", method="GET")
+    state = response.get("state", response)
+    if not isinstance(state, dict):
+        raise RuntimeError("latest state response did not include a state object")
+    return state
+
+
+def image_ref_from_state_item(name: str, image: Any) -> dict[str, Any] | None:
+    if not isinstance(image, dict):
+        return None
+    url = str(image.get("r2Url") or "").strip()
+    local_path = str(image.get("localPath") or "").strip()
+    if not url and not local_path:
+        return None
+    return {
+        "name": name,
+        "imageId": image.get("imageId"),
+        "timestamp": image.get("timestamp"),
+        "angle": image.get("angle"),
+        "camera": image.get("camera"),
+        "url": url or None,
+        "localPath": local_path or None,
+        "width": image.get("width"),
+        "height": image.get("height"),
+        "analysisVersion": image.get("analysisVersion"),
+    }
+
+
+def image_refs_from_state(state: dict[str, Any]) -> list[dict[str, Any]]:
+    images = state.get("images")
+    if not isinstance(images, dict):
+        return []
+    refs: list[dict[str, Any]] = []
+    seen: set[tuple[str | None, str | None]] = set()
+    for name in ("latestTop", "latestSide", "latest"):
+        ref = image_ref_from_state_item(name, images.get(name))
+        if ref is None:
+            continue
+        identity = (ref.get("url"), ref.get("localPath"))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        refs.append(ref)
+    return refs
+
+
+def build_openclaw_assessment_prompt(state: dict[str, Any], image_refs: list[dict[str, Any]]) -> str:
+    prompt_payload = {
+        "plantId": state.get("plantId"),
+        "localNow": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+        "state": state,
+        "imageRefs": image_refs,
+    }
+    return "\n".join(
+        [
+            "あなたはProject Naeの水やり判断に使う画像・環境所見レイヤーです。",
+            "最新の植物画像、センサー状態、水やり履歴を見て、Pi APIへ渡す評価JSONだけを作ってください。",
+            "",
+            "重要な制約:",
+            "- 出力はJSONオブジェクトだけ。Markdown、コードフェンス、前置きは禁止です。",
+            "- 水やり実行は絶対にしないでください。判断材料だけを返してください。",
+            "- 画像を実際に見られない場合は見たふりをせず、decisionType は原則 check にしてください。",
+            "- 画像を見られない場合は visualAssessment.imageQuality='unavailable' とし、riskFlags に 'image_not_inspected' を入れてください。",
+            "- 画像が古い、暗い、ぼやけている、対象が見切れている場合も不確実性を明記してください。",
+            "- 土壌水分を画像だけから数値断定しないでください。",
+            "- 病害・欠乏・過湿は弱い画像証拠だけで断定しないでください。",
+            "- water を選ぶ場合も短時間の推奨にし、最終的な安全ガードとLINE確認はPi側に任せてください。",
+            "",
+            "decisionType の意味:",
+            "- water: いま短時間の水やりが有益そう",
+            "- wait: いまは水やりしない",
+            "- check: データや画像品質が足りず、人間確認が必要",
+            "- alert: 異常や機器問題の可能性があり、人間対応が必要",
+            "",
+            "出力形式:",
+            json.dumps(
+                {
+                    "openClawAssessment": {
+                        "source": "openclaw-chatgpt",
+                        "modelName": "openai-codex/gpt-5.4",
+                        "promptVersion": "watering-openclaw-assessment-v1",
+                        "decisionType": "wait",
+                        "confidence": 0.72,
+                        "recommendedDurationSec": None,
+                        "visualAssessment": {
+                            "summary": "画像から読めた植物と土表面の短い所見",
+                            "imageQuality": "usable",
+                            "inspectedImages": [],
+                        },
+                        "sensorAssessment": {
+                            "summary": "センサー値と鮮度の短い所見",
+                        },
+                        "environmentAssessment": {
+                            "summary": "温湿度・照度・時間帯などの短い所見",
+                        },
+                        "imageRefs": [],
+                        "riskFlags": [],
+                        "rationale": [
+                            "判断理由を短く書く",
+                        ],
+                    }
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            "",
+            "入力:",
+            json.dumps(prompt_payload, ensure_ascii=False, indent=2),
+        ]
+    )
+
+
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def run_openclaw_assessment(
+    config: Config,
+    state: dict[str, Any],
+    image_refs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    env = os.environ.copy()
+    env.setdefault("OPENCLAW_NO_RESPAWN", "1")
+    completed = subprocess.run(
+        [
+            config.openclaw_bin,
+            "agent",
+            "--agent",
+            config.openclaw_agent,
+            "--message",
+            build_openclaw_assessment_prompt(state, image_refs),
+        ],
+        cwd=str(config.base_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=config.openclaw_timeout_sec,
+        check=False,
+    )
+    stdout = completed.stdout.strip()
+    stderr = completed.stderr.strip()
+    if completed.returncode != 0:
+        message = stderr or stdout or f"openclaw exited with {completed.returncode}"
+        raise RuntimeError(message[: config.openclaw_max_chars])
+    if not stdout:
+        raise RuntimeError(stderr or "openclaw returned an empty response")
+
+    parsed = extract_json_object(stdout)
+    if parsed is None:
+        raise RuntimeError(
+            "openclaw assessment did not return JSON: "
+            + stdout[: min(config.openclaw_max_chars, 500)]
+        )
+
+    assessment = parsed.get("openClawAssessment") or parsed.get("assessment")
+    if not isinstance(assessment, dict):
+        assessment = parsed
+    assessment.setdefault("source", "openclaw-chatgpt")
+    assessment.setdefault("promptVersion", "watering-openclaw-assessment-v1")
+    assessment.setdefault("analyzedAt", utc_now())
+    if image_refs and not assessment.get("imageRefs"):
+        assessment["imageRefs"] = image_refs
+    return assessment
+
+
+def build_decision_payload(
+    config: Config,
+    state: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    payload: dict[str, Any] = {
+        "plantId": config.plant_id,
+        "requestedBy": "ai",
+    }
+    if not config.openclaw_assessment_enabled:
+        return payload, None, {"status": "disabled"}
+
+    image_refs = image_refs_from_state(state)
+    if not image_refs:
+        return payload, None, {"status": "skipped", "reason": "no_image_refs"}
+
+    try:
+        assessment = run_openclaw_assessment(config, state, image_refs)
+    except Exception as error:
+        return payload, None, {"status": "failed", "error": str(error)}
+
+    payload["openClawAssessment"] = assessment
+    return payload, assessment, {"status": "completed", "imageRefCount": len(image_refs)}
 
 
 def log_system_event(
@@ -286,16 +512,21 @@ def decide_and_confirm(config: Config) -> dict[str, Any]:
     finally:
         connection.close()
 
+    state = fetch_latest_state(config)
+    payload, assessment, assessment_result = build_decision_payload(config, state)
     decision = http_json(
         config,
         "/api/agent/decisions/watering",
-        payload={
-            "plantId": config.plant_id,
-            "requestedBy": "ai",
-        },
+        payload=payload,
     )
     confirmation = request_confirmation_if_needed(config, decision)
-    return {"skipped": False, "decision": decision, "confirmation": confirmation}
+    return {
+        "skipped": False,
+        "openClawAssessment": assessment_result,
+        "decision": decision,
+        "confirmation": confirmation,
+        "assessmentSubmitted": assessment is not None,
+    }
 
 
 def parse_args(config: Config) -> Config:
@@ -308,6 +539,7 @@ def parse_args(config: Config) -> Config:
     parser.add_argument("--skip-decide", action="store_true")
     parser.add_argument("--skip-execute", action="store_true")
     parser.add_argument("--max-execute-per-run", type=int, default=config.max_execute_per_run)
+    parser.add_argument("--no-openclaw-assessment", action="store_true")
     args = parser.parse_args()
 
     config.plant_id = args.plant_id.strip()
@@ -316,6 +548,8 @@ def parse_args(config: Config) -> Config:
     config.confirm_dry_run = args.confirm_dry_run
     config.execute_dry_run = args.execute_dry_run
     config.max_execute_per_run = args.max_execute_per_run
+    if args.no_openclaw_assessment:
+        config.openclaw_assessment_enabled = False
     config.skip_decide = args.skip_decide  # type: ignore[attr-defined]
     config.skip_execute = args.skip_execute  # type: ignore[attr-defined]
     return config
@@ -335,6 +569,7 @@ def main() -> int:
         "capturedAt": utc_now(),
         "executeDryRun": config.execute_dry_run,
         "confirmDryRun": config.confirm_dry_run,
+        "openClawAssessmentEnabled": config.openclaw_assessment_enabled,
         "executions": [],
         "decisionCycle": None,
     }

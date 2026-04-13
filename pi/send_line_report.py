@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -48,6 +49,19 @@ def format_soil_moisture(value: float | None) -> str:
     return f"{normalized:.1f}%"
 
 
+def trim_text(text: str, max_chars: int) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+GERMINATION_TARGET_TEMP_SUM_C = 100.0
+GERMINATION_TARGET_TEMP_SUM_LOWER_C = 80.0
+GERMINATION_TARGET_TEMP_SUM_UPPER_C = 120.0
+GERMINATION_RECENT_DAYS = 3
+
+
 @dataclass
 class Config:
     base_dir: Path
@@ -63,6 +77,11 @@ class Config:
     public_base_url: str
     cloudflared_log_path: Path
     include_latest_image: bool
+    openclaw_report_enabled: bool
+    openclaw_bin: str
+    openclaw_agent: str
+    openclaw_timeout_sec: int
+    openclaw_max_chars: int
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -93,6 +112,11 @@ class Config:
                 )
             ).expanduser(),
             include_latest_image=os.getenv("PROJECT_NAE_INCLUDE_LATEST_IMAGE", "1").strip() not in {"0", "false", "False"},
+            openclaw_report_enabled=os.getenv("PROJECT_NAE_REPORT_OPENCLAW", "1").strip() not in {"0", "false", "False"},
+            openclaw_bin=os.getenv("PROJECT_NAE_OPENCLAW_BIN", "openclaw").strip() or "openclaw",
+            openclaw_agent=os.getenv("PROJECT_NAE_OPENCLAW_AGENT", "main").strip() or "main",
+            openclaw_timeout_sec=int(os.getenv("PROJECT_NAE_OPENCLAW_TIMEOUT_SEC", "180")),
+            openclaw_max_chars=int(os.getenv("PROJECT_NAE_REPORT_OPENCLAW_MAX_CHARS", "900")),
         )
 
     def validate(self) -> None:
@@ -104,6 +128,10 @@ class Config:
             raise RuntimeError("LINE_CHANNEL_ACCESS_TOKEN is required")
         if self.camera_stale_minutes <= 0:
             raise RuntimeError("camera stale minutes must be > 0")
+        if self.openclaw_timeout_sec <= 0:
+            raise RuntimeError("PROJECT_NAE_OPENCLAW_TIMEOUT_SEC must be > 0")
+        if self.openclaw_max_chars <= 0:
+            raise RuntimeError("PROJECT_NAE_REPORT_OPENCLAW_MAX_CHARS must be > 0")
 
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
@@ -265,12 +293,247 @@ def fetch_daily_summary(connection: sqlite3.Connection, plant_id: str, date_valu
     ).fetchone()
 
 
+def load_json_field(value: str | None) -> object:
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
+
+
+def is_sowing_detail(detail: object) -> bool:
+    if not isinstance(detail, dict):
+        return False
+    event_type = str(detail.get("eventType") or detail.get("event_type") or "").strip().lower()
+    phase = str(detail.get("phase") or "").strip().lower()
+    return event_type in {"sowing", "seed_sowing", "播種", "種まき"} or phase in {
+        "sown",
+        "seeded",
+        "播種済み",
+        "種まき済み",
+    }
+
+
+def whole_days_since(start: datetime, end: datetime | None = None) -> int:
+    reference = end or datetime.now(timezone.utc)
+    return max(0, (reference.astimezone().date() - start.astimezone().date()).days)
+
+
+def local_iso(value: datetime | str | None) -> str | None:
+    parsed = parse_timestamp(value) if isinstance(value, str) else value
+    if parsed is None:
+        return None
+    return parsed.astimezone().replace(microsecond=0).isoformat()
+
+
+def local_date(value: datetime | str | None) -> str | None:
+    parsed = parse_timestamp(value) if isinstance(value, str) else value
+    if parsed is None:
+        return None
+    return parsed.astimezone().date().isoformat()
+
+
+def fetch_sowing_context(connection: sqlite3.Connection, plant_id: str) -> dict[str, object] | None:
+    if not table_exists(connection, "grow_logs"):
+        return None
+    rows = connection.execute(
+        """
+        SELECT grow_log_id, timestamp, summary, detail_json
+        FROM grow_logs
+        WHERE plant_id = ?
+          AND log_kind IN ('observation', 'watering')
+        ORDER BY timestamp ASC
+        """,
+        (plant_id,),
+    ).fetchall()
+    for row in rows:
+        detail = load_json_field(row["detail_json"])
+        if not is_sowing_detail(detail):
+            continue
+        if isinstance(detail, dict):
+            sown_at_raw = detail.get("sownAt") or detail.get("sown_at") or row["timestamp"]
+        else:
+            sown_at_raw = row["timestamp"]
+        sown_at = parse_timestamp(str(sown_at_raw))
+        if sown_at is None:
+            continue
+        return {
+            "growLogId": row["grow_log_id"],
+            "sownAt": sown_at.isoformat().replace("+00:00", "Z"),
+            "sownLocalDate": local_date(sown_at),
+            "daysSinceSowing": whole_days_since(sown_at),
+            "summary": row["summary"],
+        }
+    return None
+
+
+def fetch_germination_context(
+    connection: sqlite3.Connection,
+    plant_id: str,
+    sowing_context: dict[str, object] | None,
+) -> dict[str, object] | None:
+    if not sowing_context:
+        return None
+    sown_at = parse_timestamp(str(sowing_context.get("sownAt") or ""))
+    if sown_at is None:
+        return None
+
+    rows = connection.execute(
+        """
+        SELECT timestamp, temperature
+        FROM sensor_logs
+        WHERE plant_id = ?
+          AND temperature IS NOT NULL
+          AND timestamp >= ?
+        ORDER BY timestamp ASC
+        """,
+        (plant_id, sown_at.isoformat().replace("+00:00", "Z")),
+    ).fetchall()
+
+    daily_temps: dict[str, list[float]] = {}
+    for row in rows:
+        observed_at = parse_timestamp(row["timestamp"])
+        if observed_at is None:
+            continue
+        try:
+            temperature = float(row["temperature"])
+        except (TypeError, ValueError):
+            continue
+        local_day = observed_at.astimezone().date().isoformat()
+        daily_temps.setdefault(local_day, []).append(temperature)
+
+    if not daily_temps:
+        return {
+            "modelVersion": "basil-germination-temperature-sum-v1",
+            "method": "simple_temperature_sum",
+            "targetCelsiusDays": GERMINATION_TARGET_TEMP_SUM_C,
+            "targetRangeCelsiusDays": [
+                GERMINATION_TARGET_TEMP_SUM_LOWER_C,
+                GERMINATION_TARGET_TEMP_SUM_UPPER_C,
+            ],
+            "status": "insufficient_temperature_data",
+            "note": "播種後の温度データがまだないため発芽予測は保留。",
+        }
+
+    daily: list[dict[str, object]] = []
+    observed_temp_sum = 0.0
+    for day, values in sorted(daily_temps.items()):
+        avg_temperature = sum(values) / len(values)
+        observed_temp_sum += avg_temperature
+        daily.append(
+            {
+                "date": day,
+                "avgTemperatureC": round(avg_temperature, 1),
+                "temperatureCelsiusDays": round(avg_temperature, 1),
+                "readingCount": len(values),
+            }
+        )
+
+    recent_temp_sums = [
+        float(item["temperatureCelsiusDays"])
+        for item in daily[-GERMINATION_RECENT_DAYS:]
+        if float(item["temperatureCelsiusDays"]) > 0
+    ]
+    projected_daily_temp_sum = (sum(recent_temp_sums) / len(recent_temp_sums)) if recent_temp_sums else 0.0
+
+    def days_until(target_value: float, observed_value: float, projected_daily_value: float) -> int | None:
+        remaining = max(0.0, target_value - observed_value)
+        if remaining <= 0:
+            return 0
+        if projected_daily_value <= 0:
+            return None
+        return int((remaining + projected_daily_value - 0.000001) // projected_daily_value)
+
+    lower_days = days_until(
+        GERMINATION_TARGET_TEMP_SUM_LOWER_C,
+        observed_temp_sum,
+        projected_daily_temp_sum,
+    )
+    target_days = days_until(
+        GERMINATION_TARGET_TEMP_SUM_C,
+        observed_temp_sum,
+        projected_daily_temp_sum,
+    )
+    upper_days = days_until(
+        GERMINATION_TARGET_TEMP_SUM_UPPER_C,
+        observed_temp_sum,
+        projected_daily_temp_sum,
+    )
+    status = "approaching" if observed_temp_sum >= GERMINATION_TARGET_TEMP_SUM_LOWER_C else "warming"
+    if observed_temp_sum >= GERMINATION_TARGET_TEMP_SUM_UPPER_C:
+        status = "expected_any_time"
+
+    return {
+        "modelVersion": "basil-germination-temperature-sum-v1",
+        "method": "simple_temperature_sum",
+        "targetCelsiusDays": GERMINATION_TARGET_TEMP_SUM_C,
+        "targetRangeCelsiusDays": [
+            GERMINATION_TARGET_TEMP_SUM_LOWER_C,
+            GERMINATION_TARGET_TEMP_SUM_UPPER_C,
+        ],
+        "observedCelsiusDays": round(observed_temp_sum, 1),
+        "remainingToTargetCelsiusDays": round(max(0.0, GERMINATION_TARGET_TEMP_SUM_C - observed_temp_sum), 1),
+        "projectedDailyCelsiusDays": round(projected_daily_temp_sum, 1),
+        "estimatedDaysRemaining": target_days,
+        "estimatedDaysRemainingRange": [lower_days, upper_days],
+        "status": status,
+        "daily": daily,
+        "note": "SwitchBotの室温の日平均を単純合算した仮説。発芽は本来、培地温の影響を強く受ける。",
+    }
+
+
+def fetch_recent_grow_logs(connection: sqlite3.Connection, plant_id: str, limit: int = 8) -> list[dict[str, object]]:
+    if not table_exists(connection, "grow_logs"):
+        return []
+    rows = connection.execute(
+        """
+        SELECT grow_log_id, timestamp, log_kind, actor_type, summary, detail_json
+        FROM grow_logs
+        WHERE plant_id = ?
+          AND log_kind != 'report'
+        ORDER BY timestamp DESC
+        LIMIT ?
+        """,
+        (plant_id, limit),
+    ).fetchall()
+    return [
+        {
+            "growLogId": row["grow_log_id"],
+            "timestamp": row["timestamp"],
+            "logKind": row["log_kind"],
+            "actorType": row["actor_type"],
+            "summary": row["summary"],
+            "detail": load_json_field(row["detail_json"]),
+        }
+        for row in rows
+    ]
+
+
+def fetch_recent_decisions(connection: sqlite3.Connection, plant_id: str, limit: int = 3) -> list[dict[str, object]]:
+    if not table_exists(connection, "ai_decisions"):
+        return []
+    rows = connection.execute(
+        """
+        SELECT decision_id, decision_type, status, confidence, recommended_duration_sec,
+               created_at, rationale_text
+        FROM ai_decisions
+        WHERE plant_id = ?
+        ORDER BY created_at DESC
+        LIMIT ?
+        """,
+        (plant_id, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def build_status_snapshot(
     *,
     plant_id: str,
     sensor_row: sqlite3.Row | None,
     image_row: sqlite3.Row | None,
     watering_row: sqlite3.Row | None,
+    germination_context: dict[str, object] | None,
 ) -> str:
     lines = [
         f"ナエ定期報告 {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M')}",
@@ -303,6 +566,16 @@ def build_status_snapshot(
         lines.append("最新画像: 未取得")
     else:
         lines.append(f"最新画像: {format_local_timestamp(image_row['timestamp'])} ({image_row['angle']})")
+
+    if germination_context:
+        estimated_days = germination_context.get("estimatedDaysRemaining")
+        observed_temp_sum = germination_context.get("observedCelsiusDays")
+        if estimated_days is None:
+            lines.append(f"発芽予測: 積算温度 {observed_temp_sum}℃日、予測は保留")
+        elif estimated_days == 0:
+            lines.append(f"発芽予測: 積算温度 {observed_temp_sum}℃日、そろそろ見えてもよい頃")
+        else:
+            lines.append(f"発芽予測: 積算温度 {observed_temp_sum}℃日、あと約{estimated_days}日")
 
     return "\n".join(lines)
 
@@ -342,6 +615,130 @@ def build_camera_missing(plant_id: str, image_row: sqlite3.Row | None, stale_min
     else:
         lines.append(f"最後の画像: {format_local_timestamp(image_row['timestamp'])}")
     return "\n".join(lines)
+
+
+def row_to_dict(row: sqlite3.Row | dict[str, object] | None) -> dict[str, object] | None:
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        return row
+    return dict(row)
+
+
+def build_report_context(
+    *,
+    connection: sqlite3.Connection,
+    config: Config,
+    sensor_row: dict[str, object] | None,
+    image_row: sqlite3.Row | None,
+    watering_row: sqlite3.Row | None,
+    template_message: str,
+    sowing_context: dict[str, object] | None,
+    germination_context: dict[str, object] | None,
+) -> dict[str, object]:
+    return {
+        "plantId": config.plant_id,
+        "reportType": config.report_type,
+        "reportDate": config.report_date,
+        "generatedAt": utc_now(),
+        "localGeneratedAt": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+        "localDate": datetime.now().astimezone().date().isoformat(),
+        "templateMessage": template_message,
+        "sensor": sensor_row,
+        "latestImage": row_to_dict(image_row),
+        "watering24h": row_to_dict(watering_row),
+        "sowing": sowing_context,
+        "germination": germination_context,
+        "recentGrowLogs": fetch_recent_grow_logs(connection, config.plant_id),
+        "recentDecisions": fetch_recent_decisions(connection, config.plant_id),
+    }
+
+
+def build_openclaw_report_prompt(context: dict[str, object]) -> str:
+    return "\n".join(
+        [
+            "あなたはProject Naeの栽培AIエージェントです。",
+            "LINEで朝昼夕に送る短い定期レポートを作ってください。",
+            "",
+            "方針:",
+            "- 日本語で、LINEで読みやすく短く。",
+            "- 単なる数値一覧ではなく、播種後日数、直近作業ログ、センサー値、画像更新、水やり状況を統合してください。",
+            "- 事実と推測を混ぜないでください。未取得の項目は未取得と書いてください。",
+            "- 今日/昨日/明日などの相対日付は context.localGeneratedAt と context.localDate のJST基準で解釈してください。UTC日付を今日として扱わないでください。",
+            "- 温湿度などの数値は context.sensor の値を優先してください。",
+            "- context.sowing があれば、context.sowing.daysSinceSowing と context.sowing.sownLocalDate を使って播種後N日目を入れてください。",
+            "- context.germination があれば、発芽予測はその値を使ってください。これは室温ベースの仮説なので断定せず、「積算温度ベースではあとN日くらい」と短く書いてください。",
+            "- 「積算温度」と言うときは context.germination.observedCelsiusDays を使ってください。",
+            "- context.germination.estimatedDaysRemainingRange があれば、必要に応じて「あとN〜M日くらい」のように表現してください。0日は「そろそろ見えてもよい頃」と表現してください。",
+            "- recentGrowLogs から直近の人間作業や観察を1つか2つだけ拾ってください。",
+            "- 水やり実行は提案しないでください。必要なら「確認して」とだけ書いてください。",
+            "- 最大600文字程度。",
+            "- 出力はJSONオブジェクトだけ。Markdown、コードフェンス、前置きは禁止。",
+            "",
+            "出力形式:",
+            json.dumps({"message": "LINEに送る定期レポート本文"}, ensure_ascii=False, indent=2),
+            "",
+            "context:",
+            json.dumps(context, ensure_ascii=False, indent=2),
+        ]
+    )
+
+
+def extract_json_object(text: str) -> dict[str, object] | None:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def run_openclaw_report(config: Config, context: dict[str, object]) -> str:
+    env = os.environ.copy()
+    env.setdefault("OPENCLAW_NO_RESPAWN", "1")
+    completed = subprocess.run(
+        [
+            config.openclaw_bin,
+            "agent",
+            "--agent",
+            config.openclaw_agent,
+            "--message",
+            build_openclaw_report_prompt(context),
+        ],
+        cwd=str(config.base_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=config.openclaw_timeout_sec,
+        check=False,
+    )
+    stdout = completed.stdout.strip()
+    stderr = completed.stderr.strip()
+    if completed.returncode != 0:
+        raise RuntimeError(stderr or stdout or f"openclaw exited with {completed.returncode}")
+    if not stdout:
+        raise RuntimeError(stderr or "openclaw returned an empty response")
+
+    parsed = extract_json_object(stdout)
+    if parsed is None:
+        return trim_text(stdout, config.openclaw_max_chars)
+    message = str(parsed.get("message") or parsed.get("reply") or "").strip()
+    if not message:
+        raise RuntimeError("openclaw report did not include message")
+    return trim_text(message, config.openclaw_max_chars)
 
 
 def discover_public_base_url(config: Config) -> str | None:
@@ -526,14 +923,34 @@ def build_message(connection: sqlite3.Connection, config: Config) -> str:
     sensor_row = fetch_latest_sensor(connection, config.plant_id)
     image_row = fetch_latest_image(connection, config.plant_id)
     watering_row = fetch_watering_rollup(connection, config.plant_id)
+    sowing_context = fetch_sowing_context(connection, config.plant_id)
+    germination_context = fetch_germination_context(connection, config.plant_id, sowing_context)
 
     if config.report_type == "status_snapshot":
-        return build_status_snapshot(
+        template_message = build_status_snapshot(
             plant_id=config.plant_id,
             sensor_row=sensor_row,
             image_row=image_row,
             watering_row=watering_row,
+            germination_context=germination_context,
         )
+        if not config.openclaw_report_enabled:
+            return template_message
+        context = build_report_context(
+            connection=connection,
+            config=config,
+            sensor_row=sensor_row,
+            image_row=image_row,
+            watering_row=watering_row,
+            template_message=template_message,
+            sowing_context=sowing_context,
+            germination_context=germination_context,
+        )
+        try:
+            return run_openclaw_report(config, context)
+        except Exception as error:
+            fallback_note = f"AI所見は一時的に省略しました: {error}"
+            return trim_text(f"{template_message}\n{fallback_note}", config.openclaw_max_chars)
 
     if config.report_type == "daily_summary":
         summary_row = fetch_daily_summary(connection, config.plant_id, config.report_date)

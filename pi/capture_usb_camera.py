@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a frame from a Raspberry Pi USB camera and record it in SQLite."""
+"""Capture a frame from a Raspberry Pi USB or RTSP camera and record it in SQLite."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ class Config:
     analysis_version: str
     angle: str
     camera_name: str
+    rtsp_transport: str
     ffmpeg_bin: str
     image_upload_url: str
     image_upload_token: str
@@ -64,6 +65,7 @@ class Config:
         analysis_version = os.getenv("PROJECT_NAE_ANALYSIS_VERSION", "usb-camera-v1").strip() or "usb-camera-v1"
         angle = os.getenv("PROJECT_NAE_CAMERA_ANGLE", "top").strip() or "top"
         camera_name = os.getenv("PROJECT_NAE_CAMERA_NAME", "pi_cam").strip() or "pi_cam"
+        rtsp_transport = os.getenv("PROJECT_NAE_RTSP_TRANSPORT", "tcp").strip() or "tcp"
         ffmpeg_bin = os.getenv("PROJECT_NAE_FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg"
         image_upload_url = os.getenv("PROJECT_NAE_IMAGE_UPLOAD_URL", "").strip()
         image_upload_token = os.getenv("PROJECT_NAE_IMAGE_UPLOAD_TOKEN", "").strip()
@@ -81,6 +83,7 @@ class Config:
             analysis_version=analysis_version,
             angle=angle,
             camera_name=camera_name,
+            rtsp_transport=rtsp_transport,
             ffmpeg_bin=ffmpeg_bin,
             image_upload_url=image_upload_url,
             image_upload_token=image_upload_token,
@@ -94,6 +97,8 @@ class Config:
             raise RuntimeError("camera name must be pi_cam or atom_cam")
         if self.angle not in {"top", "side"}:
             raise RuntimeError("angle must be top or side")
+        if self.rtsp_transport not in {"tcp", "udp"}:
+            raise RuntimeError("RTSP transport must be tcp or udp")
         if self.resized_width <= 0:
             raise RuntimeError("resized width must be > 0")
         if self.capture_width is not None and self.capture_width <= 0:
@@ -115,6 +120,10 @@ def parse_optional_int(raw: str | None) -> int | None:
     if raw is None or raw.strip() == "":
         return None
     return int(raw)
+
+
+def is_rtsp_source(camera_device: str) -> bool:
+    return camera_device.lower().startswith(("rtsp://", "rtsps://"))
 
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
@@ -236,13 +245,17 @@ def capture_original(config: Config, output_path: Path) -> None:
         "-loglevel",
         "error",
         "-y",
-        "-f",
-        "video4linux2",
     ]
-    if config.input_format:
-        command.extend(["-input_format", config.input_format])
-    if config.capture_width and config.capture_height:
-        command.extend(["-video_size", f"{config.capture_width}x{config.capture_height}"])
+
+    if is_rtsp_source(config.camera_device):
+        command.extend(["-rtsp_transport", config.rtsp_transport])
+    else:
+        command.extend(["-f", "video4linux2"])
+        if config.input_format:
+            command.extend(["-input_format", config.input_format])
+        if config.capture_width and config.capture_height:
+            command.extend(["-video_size", f"{config.capture_width}x{config.capture_height}"])
+
     command.extend(
         [
             "-i",
@@ -380,6 +393,7 @@ def parse_args(config: Config) -> Config:
     parser.add_argument("--analysis-version", default=config.analysis_version)
     parser.add_argument("--angle", default=config.angle)
     parser.add_argument("--camera-name", default=config.camera_name)
+    parser.add_argument("--rtsp-transport", default=config.rtsp_transport)
     parser.add_argument("--ffmpeg-bin", default=config.ffmpeg_bin)
     parser.add_argument("--image-upload-url", default=config.image_upload_url)
     parser.add_argument("--image-upload-timeout-sec", type=int, default=config.image_upload_timeout_sec)
@@ -394,6 +408,7 @@ def parse_args(config: Config) -> Config:
     config.analysis_version = args.analysis_version.strip() or config.analysis_version
     config.angle = args.angle.strip()
     config.camera_name = args.camera_name.strip()
+    config.rtsp_transport = args.rtsp_transport.strip() or config.rtsp_transport
     config.ffmpeg_bin = args.ffmpeg_bin.strip()
     config.image_upload_url = args.image_upload_url.strip()
     config.image_upload_timeout_sec = args.image_upload_timeout_sec
@@ -528,7 +543,7 @@ def main() -> int:
             level="info",
             plant_id=config.plant_id,
             event_type="image_captured",
-            message="USB camera frame captured and recorded locally",
+            message="Camera frame captured and recorded locally",
             detail={
                 "camera": config.camera_name,
                 "angle": config.angle,
@@ -553,7 +568,7 @@ def main() -> int:
             level="error",
             plant_id=config.plant_id,
             event_type="image_capture_failed",
-            message="USB camera capture failed",
+            message="Camera capture failed",
             detail=detail,
         )
         connection.commit()

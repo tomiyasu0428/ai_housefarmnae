@@ -6,10 +6,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import line_webhook_receiver as nae
@@ -17,6 +22,30 @@ import line_webhook_receiver as nae
 
 BRIDGE_NAME = "openclaw-line-bridge"
 DEFAULT_MAX_REPLY_CHARS = 1200
+ALLOWED_GROW_LOG_KINDS = {"observation", "decision", "confirmation", "watering", "report", "system"}
+ALLOWED_ACTOR_TYPES = {"ai", "human", "system"}
+MAX_EXTRACTED_GROW_LOGS = 4
+MAX_ACTIONS = 6
+ALLOWED_ACTION_TYPES = {
+    "reply",
+    "append_grow_log",
+    "capture_image",
+    "read_sensor",
+    "send_status_summary",
+    "request_watering_confirmation",
+}
+DISALLOWED_ACTION_TYPES = {
+    "execute_watering",
+    "switchbot_plug_on",
+    "switchbot_plug_off",
+    "delete_logs",
+    "change_settings",
+}
+SOWING_EVENT_TYPES = {"sowing", "seed_sowing", "播種", "種まき"}
+GERMINATION_TARGET_TEMP_SUM_C = 100.0
+GERMINATION_TARGET_TEMP_SUM_LOWER_C = 80.0
+GERMINATION_TARGET_TEMP_SUM_UPPER_C = 120.0
+GERMINATION_RECENT_DAYS = 3
 
 
 class BridgeConfig:
@@ -24,6 +53,8 @@ class BridgeConfig:
         self.openclaw_bin = os.getenv("PROJECT_NAE_OPENCLAW_BIN", "openclaw").strip() or "openclaw"
         self.openclaw_agent = os.getenv("PROJECT_NAE_OPENCLAW_AGENT", "main").strip() or "main"
         self.openclaw_timeout_sec = int(os.getenv("PROJECT_NAE_OPENCLAW_TIMEOUT_SEC", "180"))
+        self.camera_capture_timeout_sec = int(os.getenv("PROJECT_NAE_CAMERA_CAPTURE_TIMEOUT_SEC", "60"))
+        self.sensor_capture_timeout_sec = int(os.getenv("PROJECT_NAE_SWITCHBOT_TIMEOUT_SEC", "15")) + 10
         self.max_per_run = int(os.getenv("PROJECT_NAE_LINE_COMMAND_MAX_PER_RUN", "3"))
         self.max_reply_chars = int(os.getenv("PROJECT_NAE_LINE_COMMAND_MAX_REPLY_CHARS", str(DEFAULT_MAX_REPLY_CHARS)))
         self.dry_run = os.getenv("PROJECT_NAE_LINE_COMMAND_DRY_RUN", "0").strip() == "1"
@@ -31,6 +62,10 @@ class BridgeConfig:
     def validate(self) -> None:
         if self.openclaw_timeout_sec <= 0:
             raise RuntimeError("PROJECT_NAE_OPENCLAW_TIMEOUT_SEC must be > 0")
+        if self.camera_capture_timeout_sec <= 0:
+            raise RuntimeError("PROJECT_NAE_CAMERA_CAPTURE_TIMEOUT_SEC must be > 0")
+        if self.sensor_capture_timeout_sec <= 0:
+            raise RuntimeError("PROJECT_NAE_SWITCHBOT_TIMEOUT_SEC must produce a positive timeout")
         if self.max_per_run <= 0:
             raise RuntimeError("PROJECT_NAE_LINE_COMMAND_MAX_PER_RUN must be > 0")
         if self.max_reply_chars <= 0:
@@ -115,9 +150,200 @@ def claim_pending_commands(limit: int) -> list[dict[str, Any]]:
         connection.close()
 
 
+def parse_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def whole_days_since(start: datetime, end: datetime | None = None) -> int:
+    reference = end or datetime.now(timezone.utc)
+    return max(0, (reference.astimezone().date() - start.astimezone().date()).days)
+
+
+def local_iso(value: datetime | str | None) -> str | None:
+    parsed = parse_timestamp(value if isinstance(value, str) else None) if not isinstance(value, datetime) else value
+    if parsed is None:
+        return None
+    return parsed.astimezone().replace(microsecond=0).isoformat()
+
+
+def local_date(value: datetime | str | None) -> str | None:
+    parsed = parse_timestamp(value if isinstance(value, str) else None) if not isinstance(value, datetime) else value
+    if parsed is None:
+        return None
+    return parsed.astimezone().date().isoformat()
+
+
+def is_sowing_detail(detail: Any) -> bool:
+    if not isinstance(detail, dict):
+        return False
+    event_type = str(detail.get("eventType") or detail.get("event_type") or "").strip().lower()
+    phase = str(detail.get("phase") or "").strip().lower()
+    if event_type in SOWING_EVENT_TYPES:
+        return True
+    return phase in {"sown", "seeded", "播種済み", "種まき済み"}
+
+
+def load_sowing_context(connection: sqlite3.Connection, plant_id: str) -> dict[str, Any] | None:
+    rows = connection.execute(
+        """
+        SELECT grow_log_id, timestamp, summary, detail_json
+        FROM grow_logs
+        WHERE plant_id = ?
+          AND log_kind IN ('observation', 'watering')
+        ORDER BY timestamp ASC
+        """,
+        (plant_id,),
+    ).fetchall()
+    for row in rows:
+        detail = load_json_field(row["detail_json"]) or {}
+        if not is_sowing_detail(detail):
+            continue
+        sown_at = parse_timestamp(str(detail.get("sownAt") or detail.get("sown_at") or row["timestamp"]))
+        if not sown_at:
+            continue
+        return {
+            "growLogId": row["grow_log_id"],
+            "sownAt": sown_at.isoformat().replace("+00:00", "Z"),
+            "sownLocalDate": local_date(sown_at),
+            "daysSinceSowing": whole_days_since(sown_at),
+            "summary": row["summary"],
+        }
+    return None
+
+
+def fetch_germination_context(
+    connection: sqlite3.Connection,
+    plant_id: str,
+    sowing_context: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not sowing_context:
+        return None
+    sown_at = parse_timestamp(str(sowing_context.get("sownAt") or ""))
+    if sown_at is None:
+        return None
+
+    rows = connection.execute(
+        """
+        SELECT timestamp, temperature
+        FROM sensor_logs
+        WHERE plant_id = ?
+          AND temperature IS NOT NULL
+          AND timestamp >= ?
+        ORDER BY timestamp ASC
+        """,
+        (plant_id, sown_at.isoformat().replace("+00:00", "Z")),
+    ).fetchall()
+
+    daily_temps: dict[str, list[float]] = {}
+    for row in rows:
+        observed_at = parse_timestamp(row["timestamp"])
+        if observed_at is None:
+            continue
+        try:
+            temperature = float(row["temperature"])
+        except (TypeError, ValueError):
+            continue
+        local_day = observed_at.astimezone().date().isoformat()
+        daily_temps.setdefault(local_day, []).append(temperature)
+
+    if not daily_temps:
+        return {
+            "modelVersion": "basil-germination-temperature-sum-v1",
+            "method": "simple_temperature_sum",
+            "targetCelsiusDays": GERMINATION_TARGET_TEMP_SUM_C,
+            "targetRangeCelsiusDays": [
+                GERMINATION_TARGET_TEMP_SUM_LOWER_C,
+                GERMINATION_TARGET_TEMP_SUM_UPPER_C,
+            ],
+            "status": "insufficient_temperature_data",
+            "note": "播種後の温度データがまだないため発芽予測は保留。",
+        }
+
+    daily: list[dict[str, Any]] = []
+    observed_temp_sum = 0.0
+    for day, values in sorted(daily_temps.items()):
+        avg_temperature = sum(values) / len(values)
+        observed_temp_sum += avg_temperature
+        daily.append(
+            {
+                "date": day,
+                "avgTemperatureC": round(avg_temperature, 1),
+                "temperatureCelsiusDays": round(avg_temperature, 1),
+                "readingCount": len(values),
+            }
+        )
+
+    recent_temp_sums = [
+        item["temperatureCelsiusDays"]
+        for item in daily[-GERMINATION_RECENT_DAYS:]
+        if item["temperatureCelsiusDays"] > 0
+    ]
+    projected_daily_temp_sum = (sum(recent_temp_sums) / len(recent_temp_sums)) if recent_temp_sums else 0.0
+
+    def days_until(target_value: float, observed_value: float, projected_daily_value: float) -> int | None:
+        remaining = max(0.0, target_value - observed_value)
+        if remaining <= 0:
+            return 0
+        if projected_daily_value <= 0:
+            return None
+        return int((remaining + projected_daily_value - 0.000001) // projected_daily_value)
+
+    lower_days = days_until(
+        GERMINATION_TARGET_TEMP_SUM_LOWER_C,
+        observed_temp_sum,
+        projected_daily_temp_sum,
+    )
+    target_days = days_until(
+        GERMINATION_TARGET_TEMP_SUM_C,
+        observed_temp_sum,
+        projected_daily_temp_sum,
+    )
+    upper_days = days_until(
+        GERMINATION_TARGET_TEMP_SUM_UPPER_C,
+        observed_temp_sum,
+        projected_daily_temp_sum,
+    )
+    status = "approaching" if observed_temp_sum >= GERMINATION_TARGET_TEMP_SUM_LOWER_C else "warming"
+    if observed_temp_sum >= GERMINATION_TARGET_TEMP_SUM_UPPER_C:
+        status = "expected_any_time"
+
+    return {
+        "modelVersion": "basil-germination-temperature-sum-v1",
+        "method": "simple_temperature_sum",
+        "targetCelsiusDays": GERMINATION_TARGET_TEMP_SUM_C,
+        "targetRangeCelsiusDays": [
+            GERMINATION_TARGET_TEMP_SUM_LOWER_C,
+            GERMINATION_TARGET_TEMP_SUM_UPPER_C,
+        ],
+        "observedCelsiusDays": round(observed_temp_sum, 1),
+        "remainingToTargetCelsiusDays": round(max(0.0, GERMINATION_TARGET_TEMP_SUM_C - observed_temp_sum), 1),
+        "projectedDailyCelsiusDays": round(projected_daily_temp_sum, 1),
+        "estimatedDaysRemaining": target_days,
+        "estimatedDaysRemainingRange": [lower_days, upper_days],
+        "status": status,
+        "daily": daily,
+        "note": "SwitchBotの室温の日平均を単純合算した仮説。発芽は本来、培地温の影響を強く受ける。",
+    }
+
+
 def load_recent_context(plant_id: str) -> dict[str, Any]:
     connection = nae.connect_db()
     try:
+        sowing_context = load_sowing_context(connection, plant_id)
+        germination_context = fetch_germination_context(connection, plant_id, sowing_context)
         decisions = connection.execute(
             """
             SELECT decision_id, decision_type, status, confidence, recommended_duration_sec,
@@ -144,6 +370,8 @@ def load_recent_context(plant_id: str) -> dict[str, Any]:
 
     return {
         "latestState": nae.get_latest_state(plant_id),
+        "sowing": sowing_context,
+        "germination": germination_context,
         "recentDecisions": [dict(row) for row in decisions],
         "recentGrowLogs": [dict(row) for row in grow_logs],
     }
@@ -158,22 +386,105 @@ def build_openclaw_prompt(command: dict[str, Any], context: dict[str, Any]) -> s
             "text": command["command_text"],
             "normalizedText": command["normalized_text"],
             "createdAt": command["created_at"],
+            "localCreatedAt": local_iso(command["created_at"]),
+            "localCreatedDate": local_date(command["created_at"]),
             "payload": command["payload"],
         },
+        "localNow": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+        "localDate": datetime.now().astimezone().date().isoformat(),
         "context": context,
     }
     return "\n".join(
         [
             "あなたはProject Naeの栽培AIエージェントです。",
-            "LINEで届いたユーザーの質問に、日本語で短く実用的に返信してください。",
+            "LINEで届いたユーザーの質問に返信し、栽培日誌として保存すべき事実があれば構造化してください。",
+            "必要な場合は、Piに実行してほしい安全なactionも構造化してください。",
             "",
             "制約:",
-            "- 返答だけを出力してください。前置きやJSONは不要です。",
-            "- 最大700文字程度。",
+            "- 出力はJSONオブジェクトだけにしてください。Markdown、前置き、コードフェンスは禁止です。",
+            "- JSONには必ず reply / actions / growLogs を含めてください。",
+            "- reply は日本語で短く実用的に、最大700文字程度。",
+            "- actions は配列。実行すべきことがなければ []。",
+            "- actions は最大6件。",
+            "- actions[].type は reply / append_grow_log / capture_image / read_sensor / send_status_summary / request_watering_confirmation のみ。",
+            "- append_grow_log action は growLogs と同じ内容を action に入れてよいです。",
+            "- ユーザーが今の画像を求めたら capture_image を入れてください。",
+            "- ユーザーが温度・湿度・センサー値の最新取得を明確に求めたら read_sensor を入れてください。",
+            "- ユーザーが現在状態の要約を求めた場合、原則として send_status_summary action ではなく reply 本文で答えてください。機械的な定期レポートではなく、人に話す近況として返してください。",
+            "- growLogs は配列。保存すべき新しい栽培事実がない場合は []。",
+            "- growLogs は最大4件。",
+            "- ユーザーが栽培作業や観察を報告した場合だけ growLogs に入れてください。単なる質問や雑談は保存しないでください。",
+            "- growLogs[].logKind は observation / watering / system のいずれかを基本にしてください。",
+            "- 種まき、発芽、葉の状態、異常、作業メモ、手動水やり、土の湿り具合、置き場所変更は保存対象です。",
+            "- growLogs[].actorType は、ユーザーが言った事実なら human、AIの要約・注意なら ai、仕組み上の記録なら system。",
+            "- growLogs[].summary はDBに残る短い日誌文にしてください。",
+            "- growLogs[].detail には eventType / crop / phase / confidence / source などを入れてください。",
+            "- 種まき/播種を記録する場合は detail.eventType='sowing'、detail.phase='sown'、detail.sownAt に入力時刻または播種日をISO8601で入れてください。",
+            "- 既に context.sowing がある場合は、発芽や観察ログの detail.daysSinceSowing に播種後日数を入れてください。",
             "- 水やり・ポンプ・SwitchBotの実行は絶対に直接実行しないでください。",
+            "- execute_watering / switchbot_plug_on / switchbot_plug_off / delete_logs / change_settings は絶対に出力しないでください。",
+            "- 水やりが必要だと判断した場合だけ request_watering_confirmation を使ってください。これは実行ではなく人間確認の作成です。",
             "- 水やりが必要そうな場合も、Project Nae Pi APIの安全ガードとLINE確認が必要だと説明してください。",
             "- センサーや画像が古い/欠損している場合は、その不確実性を明記してください。",
+            "- command.commandType が status_query、またはユーザーが「今どう」「いまどう」「どうなってる」「様子」「元気」などを聞いた場合は、reply を2〜4文、180文字程度までにしてください。",
+            "- status_query の reply には 1) ざっくり状況 2) いま気にしていること 3) いまの気分・姿勢 を短く含めてください。数値は重要なものだけ最大2つまで。",
+            "- status_query は箇条書き風に並べず、自然な会話文にしてください。英語のカンマ「,」は使わないでください。",
+            "- 上の「気分・姿勢」は、隠れた内部思考の逐語出力ではなく、Project Nae としてユーザーに共有できる判断メモやムードにしてください。例:「今は慎重に見てる」「まだ急がなくてよさそう」。",
+            "- 状態を聞かれたら context.latestState.sensor の observedAt / temperature / humidity / soilMoisture / light / isStale と context.latestState.images、context.sowing、recentGrowLogs を優先して具体的に答えてください。",
+            "- context.germination があれば、発芽予測はその値を使ってください。これは室温ベースの仮説なので断定せず、「積算温度ベースではあとN日くらい」と表現してください。",
+            "- 「積算温度」と言うときは context.germination.observedCelsiusDays を使ってください。",
+            "- context.germination.estimatedDaysRemainingRange があれば、必要に応じて「あとN〜M日くらい」のように短く伝えてください。0日は「そろそろ見えてもよい頃」と表現してください。",
+            "- soilMoisture や light が null の場合は、まだ取得できていない項目として明記してください。",
             "- 分からないことは推測で断定しないでください。",
+            "- 今日/昨日/明日などの相対日付は command.localCreatedAt と localDate のJST基準で解釈してください。UTC日付を今日として扱わないでください。",
+            "- context.sowing.daysSinceSowing はJSTの暦日で計算済みです。播種が昨日なら「昨日播種」「播種後1日目」と表現してください。",
+            "",
+            "出力形式:",
+            json.dumps(
+                {
+                    "reply": "LINEへ送る返事",
+                    "actions": [
+                        {
+                            "type": "append_grow_log",
+                            "reason": "ユーザーが播種完了を報告したため",
+                            "logKind": "observation",
+                            "actorType": "human",
+                            "summary": "バジルの種まき完了。土を軽く湿らせた。",
+                            "detail": {
+                                "eventType": "sowing",
+                                "crop": "basil",
+                                "phase": "sown",
+                                "sownAt": "2026-04-10T12:00:00Z",
+                                "daysSinceSowing": 0,
+                                "source": "line",
+                                "confidence": 0.95,
+                            },
+                        },
+                        {
+                            "type": "read_sensor",
+                            "reason": "ユーザーが最新の温湿度を求めたため",
+                        },
+                    ],
+                    "growLogs": [
+                        {
+                            "logKind": "observation",
+                            "actorType": "human",
+                            "summary": "バジルの種まき完了。土を軽く湿らせた。",
+                            "detail": {
+                                "eventType": "sowing",
+                                "crop": "basil",
+                                "phase": "sown",
+                                "sownAt": "2026-04-10T12:00:00Z",
+                                "daysSinceSowing": 0,
+                                "source": "line",
+                                "confidence": 0.95,
+                            },
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
             "",
             "入力:",
             json.dumps(prompt_payload, ensure_ascii=False, indent=2),
@@ -186,6 +497,307 @@ def trim_reply(text: str, max_chars: int) -> str:
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+def contains_any(text: str, keywords: set[str]) -> bool:
+    return any(keyword in text for keyword in keywords)
+
+
+def is_camera_snapshot_request(command: dict[str, Any]) -> bool:
+    text = str(command.get("normalized_text") or command.get("command_text") or "").lower()
+    image_words = {"画像", "写真", "カメラ", "photo", "image", "picture"}
+    request_words = {"見せて", "見して", "みせて", "みして", "送って", "おくって", "撮って", "撮影", "今", "いま", "現在"}
+    return contains_any(text, image_words) and contains_any(text, request_words)
+
+
+def discover_public_base_url() -> str | None:
+    configured = os.getenv("PROJECT_NAE_PUBLIC_BASE_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+    log_path = Path(
+        os.getenv(
+            "PROJECT_NAE_CLOUDFLARED_LOG_PATH",
+            str(nae.CONFIG.base_dir / "logs" / "cloudflared-quick-tunnel.log"),
+        )
+    ).expanduser()
+    if not log_path.is_file():
+        return None
+    text = log_path.read_text(encoding="utf-8", errors="ignore")
+    matches = re.findall(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", text)
+    if not matches:
+        return None
+    return matches[-1].rstrip("/")
+
+
+def build_public_media_url(local_path: str | None) -> str | None:
+    if not local_path:
+        return None
+    base_url = discover_public_base_url()
+    if not base_url:
+        return None
+    candidate = Path(local_path).expanduser().resolve()
+    media_root = nae.CONFIG.media_root.resolve()
+    try:
+        relative = candidate.relative_to(media_root)
+    except ValueError:
+        return None
+    encoded_relative = "/".join(urllib.parse.quote(part) for part in relative.parts)
+    return f"{base_url}/media/{encoded_relative}"
+
+
+def capture_usb_camera(command: dict[str, Any]) -> dict[str, Any]:
+    env = os.environ.copy()
+    env["PROJECT_NAE_PLANT_ID"] = command["plant_id"]
+    script_path = nae.CONFIG.base_dir / "services" / "capture_usb_camera.py"
+    completed = subprocess.run(
+        [sys.executable, str(script_path), "--plant-id", command["plant_id"]],
+        cwd=str(nae.CONFIG.base_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=CONFIG.camera_capture_timeout_sec,
+        check=False,
+    )
+    stdout = completed.stdout.strip()
+    stderr = completed.stderr.strip()
+    raw = stdout or stderr
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {"rawOutput": raw}
+    if completed.returncode != 0 or not parsed.get("ok"):
+        raise RuntimeError(str(parsed.get("error") or stderr or stdout or "camera capture failed"))
+    return parsed
+
+
+def capture_switchbot_sensor(command: dict[str, Any]) -> dict[str, Any]:
+    env = os.environ.copy()
+    env["PROJECT_NAE_PLANT_ID"] = command["plant_id"]
+    script_path = nae.CONFIG.base_dir / "services" / "capture_switchbot_reading.py"
+    completed = subprocess.run(
+        [sys.executable, str(script_path), "--plant-id", command["plant_id"]],
+        cwd=str(nae.CONFIG.base_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=CONFIG.sensor_capture_timeout_sec,
+        check=False,
+    )
+    stdout = completed.stdout.strip()
+    stderr = completed.stderr.strip()
+    raw = stdout or stderr
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        parsed = {"rawOutput": raw}
+    if completed.returncode != 0 or not parsed.get("ok"):
+        raise RuntimeError(str(parsed.get("error") or stderr or stdout or "sensor capture failed"))
+    return parsed
+
+
+def format_sensor_summary(sensor: dict[str, Any] | None) -> str:
+    if not isinstance(sensor, dict) or not sensor:
+        return "センサー値はまだ取得できていません。"
+
+    observed_at = sensor.get("observedAt") or sensor.get("timestamp") or "時刻不明"
+    values: list[str] = []
+    temperature = sensor.get("temperature")
+    humidity = sensor.get("humidity")
+    soil_moisture = sensor.get("soilMoisture")
+    light = sensor.get("light")
+    if temperature is not None:
+        values.append(f"温度 {float(temperature):g}℃")
+    if humidity is not None:
+        values.append(f"湿度 {float(humidity):g}%")
+    if soil_moisture is not None:
+        values.append(f"土壌水分 {float(soil_moisture):g}%")
+    if light is not None:
+        values.append(f"照度 {float(light):g}")
+    if not values:
+        values.append("取得済みの数値なし")
+    stale_note = " 古い可能性があります。" if sensor.get("isStale") else ""
+    return f"最新センサー: {' / '.join(values)}。観測時刻: {observed_at}。{stale_note}"
+
+
+def request_watering_confirmation(command: dict[str, Any], action: dict[str, Any]) -> dict[str, Any]:
+    assessment = action.get("assessment")
+    if not isinstance(assessment, dict):
+        assessment = {}
+    decision = nae.decide_watering(
+        {
+            "plantId": command["plant_id"],
+            "requestedBy": "ai",
+            "correlationId": command["command_id"],
+            "openClawAssessment": {
+                **assessment,
+                "source": assessment.get("source") or "line_openclaw_action",
+            },
+        }
+    )
+    if decision.get("decisionType") != "water":
+        return {
+            "type": "request_watering_confirmation",
+            "status": "skipped",
+            "decisionId": decision.get("decisionId"),
+            "summary": "安全判定では今すぐの水やり確認は作成しませんでした。",
+            "decision": decision,
+        }
+
+    confirmation = nae.request_human_confirmation(
+        {
+            "plantId": command["plant_id"],
+            "decisionId": decision["decisionId"],
+            "channel": "line",
+            "recipientId": resolve_reply_recipient(command),
+            "messageType": "confirm_watering",
+            "dryRun": CONFIG.dry_run,
+        },
+        f"line-action-confirm-{command['command_id']}-{decision['decisionId']}",
+    )
+    return {
+        "type": "request_watering_confirmation",
+        "status": "completed",
+        "decisionId": decision.get("decisionId"),
+        "confirmationId": confirmation.get("confirmationId"),
+        "summary": "水やり確認をLINEで作成しました。実行は承認後だけです。",
+    }
+
+
+def build_line_image_messages(reply_text: str, image_url: str) -> list[dict[str, str]]:
+    return [
+        {"type": "text", "text": reply_text},
+        {
+            "type": "image",
+            "originalContentUrl": image_url,
+            "previewImageUrl": image_url,
+        },
+    ]
+
+
+def send_line_messages(command: dict[str, Any], messages: list[dict[str, str]]) -> dict[str, Any]:
+    recipient_id = resolve_reply_recipient(command)
+    if CONFIG.dry_run:
+        return {
+            "dryRun": True,
+            "recipientId": recipient_id,
+            "messages": messages,
+        }
+    if not nae.CONFIG.line_access_token:
+        raise RuntimeError("LINE_CHANNEL_ACCESS_TOKEN is required")
+    payload = json.dumps(
+        {
+            "to": recipient_id,
+            "messages": messages,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    request = urllib.request.Request(
+        nae.CONFIG.line_push_url,
+        data=payload,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": f"Bearer {nae.CONFIG.line_access_token}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        body = response.read().decode("utf-8")
+        return {"status": response.status, "body": body}
+
+
+def process_camera_snapshot_command(command: dict[str, Any]) -> dict[str, Any]:
+    captured = capture_usb_camera(command)
+    image_url = str(captured.get("r2Url") or "").strip() or build_public_media_url(captured.get("resizedPath"))
+    if not image_url:
+        raise RuntimeError("captured image has no public URL")
+    reply_text = build_camera_snapshot_reply(command, captured, image_url)
+    messages = build_line_image_messages(reply_text, image_url)
+    line_response = send_line_messages(command, messages)
+    mark_completed(command, reply_text, line_response, [], True)
+    return {
+        "commandId": command["command_id"],
+        "status": "completed",
+        "reply": reply_text,
+        "imageUrl": image_url,
+        "capturedAt": captured.get("capturedAt"),
+        "savedGrowLogs": 0,
+    }
+
+
+def fallback_camera_snapshot_reply(captured: dict[str, Any]) -> str:
+    return (
+        f"いま撮影しました。{captured.get('angle', 'top')} カメラの画像です。"
+        "画像が古くならないよう、このリクエスト時点で撮り直しています。"
+    )
+
+
+def build_camera_snapshot_comment_prompt(
+    command: dict[str, Any],
+    captured: dict[str, Any],
+    image_url: str,
+    context: dict[str, Any],
+) -> str:
+    payload = {
+        "command": {
+            "text": command["command_text"],
+            "plantId": command["plant_id"],
+            "localCreatedAt": local_iso(command["created_at"]),
+        },
+        "capturedImage": {
+            "capturedAt": captured.get("capturedAt"),
+            "camera": captured.get("camera"),
+            "angle": captured.get("angle"),
+            "localPath": captured.get("resizedPath"),
+            "publicUrl": image_url,
+        },
+        "context": {
+            "sensor": (context.get("latestState") or {}).get("sensor") if isinstance(context.get("latestState"), dict) else None,
+            "sowing": context.get("sowing"),
+            "recentGrowLogs": context.get("recentGrowLogs", [])[:3],
+        },
+    }
+    return "\n".join(
+        [
+            "あなたはProject Naeの栽培AIエージェントです。",
+            "いま撮影した画像を見て、LINEで画像と一緒に送る短いコメントを作ってください。",
+            "",
+            "制約:",
+            "- 出力はJSONオブジェクトだけ。Markdown、前置き、コードフェンスは禁止です。",
+            "- message は日本語で2〜3文、160文字程度まで。",
+            "- 実際に画像で見えることだけを言ってください。土や芽が見えないなら、見えないと短く言ってください。",
+            "- 病害・欠乏・水切れ・過湿は弱い画像証拠だけで断定しないでください。",
+            "- 水やり実行は提案しないでください。必要なら「確認したい」程度にしてください。",
+            "- ユーザーが知りたいのは、写真そのものへのざっくり所見と、今こちらが気にしていることです。",
+            "- 英語のカンマ「,」は使わないでください。",
+            "",
+            "出力形式:",
+            json.dumps(
+                {
+                    "message": "いま撮った写真です。フタ越しで土や芽はまだ見えないので、今は水やりより確認材料を増やしたいです。",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            "",
+            "入力:",
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        ]
+    )
+
+
+def build_camera_snapshot_reply(command: dict[str, Any], captured: dict[str, Any], image_url: str) -> str:
+    try:
+        context = load_recent_context(command["plant_id"])
+        raw_reply = run_openclaw(build_camera_snapshot_comment_prompt(command, captured, image_url, context))
+        parsed = extract_json_object(raw_reply)
+        if parsed is None:
+            return trim_reply(raw_reply, 220)
+        message = str(parsed.get("message") or parsed.get("reply") or "").strip()
+        if not message:
+            return fallback_camera_snapshot_reply(captured)
+        return trim_reply(message, 220)
+    except Exception:
+        return fallback_camera_snapshot_reply(captured)
 
 
 def run_openclaw(prompt: str) -> str:
@@ -214,10 +826,366 @@ def run_openclaw(prompt: str) -> str:
         raise RuntimeError(detail)
     if not stdout:
         raise RuntimeError(stderr or "openclaw returned an empty response")
-    return trim_reply(stdout, CONFIG.max_reply_chars)
+    return stdout
 
 
-def deterministic_reply(command: dict[str, Any]) -> str | None:
+def extract_json_object(text: str) -> dict[str, Any] | None:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def enrich_days_since_sowing(item: dict[str, Any], sowing_context: dict[str, Any] | None) -> None:
+    detail = item.get("detail")
+    if not isinstance(detail, dict) or not sowing_context:
+        return
+    if "daysSinceSowing" in detail or is_sowing_detail(detail):
+        return
+    sown_at = parse_timestamp(str(sowing_context.get("sownAt") or ""))
+    item_time = parse_timestamp(str(item.get("timestamp") or "")) or datetime.now(timezone.utc)
+    if sown_at:
+        detail["sownAt"] = sowing_context["sownAt"]
+        detail["daysSinceSowing"] = whole_days_since(sown_at, item_time)
+
+
+def sanitize_extracted_grow_logs(
+    command: dict[str, Any],
+    grow_logs: Any,
+    sowing_context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if not isinstance(grow_logs, list):
+        return []
+
+    sanitized: list[dict[str, Any]] = []
+    for item in grow_logs[:MAX_EXTRACTED_GROW_LOGS]:
+        if not isinstance(item, dict):
+            continue
+        log_kind = str(item.get("logKind") or item.get("log_kind") or "observation").strip()
+        actor_type = str(item.get("actorType") or item.get("actor_type") or "human").strip()
+        summary = str(item.get("summary") or "").strip()
+        if log_kind not in ALLOWED_GROW_LOG_KINDS:
+            continue
+        if actor_type not in ALLOWED_ACTOR_TYPES:
+            continue
+        if not summary:
+            continue
+        detail = item.get("detail")
+        if not isinstance(detail, dict):
+            detail = {}
+        timestamp = str(item.get("timestamp") or command["created_at"] or nae.utc_now())
+        parsed_timestamp = parse_timestamp(timestamp) or datetime.now(timezone.utc)
+        if is_sowing_detail(detail):
+            detail.setdefault("eventType", "sowing")
+            detail.setdefault("phase", "sown")
+            detail.setdefault("sownAt", parsed_timestamp.isoformat().replace("+00:00", "Z"))
+            detail.setdefault("daysSinceSowing", 0)
+        detail = {
+            **detail,
+            "source": detail.get("source") or "line_openclaw_extraction",
+            "commandId": command["command_id"],
+            "commandType": command["command_type"],
+            "rawText": command["command_text"],
+        }
+        sanitized_item = {
+            "plantId": command["plant_id"],
+            "logKind": log_kind,
+            "actorType": actor_type,
+            "actorId": command.get("source_user_id") or "line",
+            "timestamp": timestamp,
+            "summary": trim_reply(summary, 700),
+            "detail": detail,
+            "correlationId": command["command_id"],
+        }
+        enrich_days_since_sowing(sanitized_item, sowing_context)
+        sanitized.append(sanitized_item)
+    return sanitized
+
+
+def sanitize_actions(
+    command: dict[str, Any],
+    actions: Any,
+    sowing_context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if not isinstance(actions, list):
+        return []
+
+    sanitized: list[dict[str, Any]] = []
+    for item in actions[:MAX_ACTIONS]:
+        if not isinstance(item, dict):
+            continue
+        action_type = str(item.get("type") or item.get("actionType") or "").strip()
+        if not action_type:
+            continue
+        action_type = re.sub(r"[^a-zA-Z0-9_]+", "_", action_type).lower()
+        reason = str(item.get("reason") or "").strip()
+
+        if action_type in DISALLOWED_ACTION_TYPES:
+            sanitized.append(
+                {
+                    "type": action_type,
+                    "status": "rejected",
+                    "reason": reason or "disallowed action",
+                }
+            )
+            continue
+        if action_type not in ALLOWED_ACTION_TYPES:
+            continue
+        if action_type == "reply":
+            continue
+
+        if action_type == "append_grow_log":
+            grow_logs = sanitize_extracted_grow_logs(command, [item], sowing_context)
+            if not grow_logs:
+                continue
+            sanitized.append(
+                {
+                    "type": "append_grow_log",
+                    "reason": reason,
+                    "growLog": grow_logs[0],
+                }
+            )
+            continue
+
+        sanitized.append(
+            {
+                "type": action_type,
+                "reason": reason,
+                "payload": item,
+            }
+        )
+    return sanitized
+
+
+def dedupe_grow_logs(grow_logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    deduped: list[dict[str, Any]] = []
+    for item in grow_logs:
+        detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+        key = json.dumps(
+            {
+                "kind": item.get("logKind"),
+                "actor": item.get("actorType"),
+                "summary": item.get("summary"),
+                "eventType": detail.get("eventType"),
+                "phase": detail.get("phase"),
+                "timestamp": item.get("timestamp"),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return deduped
+
+
+def parse_openclaw_response(
+    raw_text: str,
+    command: dict[str, Any],
+    sowing_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    parsed = extract_json_object(raw_text)
+    if not parsed:
+        return {
+            "replyText": trim_reply(raw_text, CONFIG.max_reply_chars),
+            "growLogs": [],
+            "actions": [],
+            "structured": False,
+        }
+
+    reply = str(parsed.get("reply") or parsed.get("message") or "").strip()
+    if not reply:
+        reply = "確認しました。"
+    grow_logs = sanitize_extracted_grow_logs(
+        command,
+        parsed.get("growLogs") or parsed.get("grow_logs"),
+        sowing_context,
+    )
+    actions = sanitize_actions(
+        command,
+        parsed.get("actions") or [],
+        sowing_context,
+    )
+    return {
+        "replyText": trim_reply(reply, CONFIG.max_reply_chars),
+        "growLogs": grow_logs,
+        "actions": actions,
+        "structured": True,
+    }
+
+
+def append_extracted_grow_logs(grow_logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    saved: list[dict[str, Any]] = []
+    for item in grow_logs:
+        saved.append(nae.append_grow_log(item))
+    return saved
+
+
+def execute_actions(command: dict[str, Any], actions: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    action_results: list[dict[str, Any]] = []
+    grow_logs_to_save: list[dict[str, Any]] = []
+
+    for action in actions:
+        action_type = action["type"]
+        try:
+            if action.get("status") == "rejected":
+                action_results.append(
+                    {
+                        "type": action_type,
+                        "status": "rejected",
+                        "summary": "許可されていないactionなので実行しませんでした。",
+                    }
+                )
+                continue
+
+            if action_type == "append_grow_log":
+                grow_log = action.get("growLog")
+                if isinstance(grow_log, dict):
+                    grow_logs_to_save.append(grow_log)
+                    action_results.append(
+                        {
+                            "type": action_type,
+                            "status": "queued",
+                            "summary": "栽培日誌へ保存します。",
+                        }
+                    )
+                continue
+
+            if action_type == "capture_image":
+                captured = capture_usb_camera(command)
+                image_url = str(captured.get("r2Url") or "").strip() or build_public_media_url(
+                    captured.get("resizedPath")
+                )
+                if not image_url:
+                    raise RuntimeError("captured image has no public URL")
+                action_results.append(
+                    {
+                        "type": action_type,
+                        "status": "completed",
+                        "summary": "いまの画像を撮影しました。",
+                        "imageUrl": image_url,
+                        "capturedAt": captured.get("capturedAt"),
+                        "angle": captured.get("angle"),
+                    }
+                )
+                continue
+
+            if action_type == "read_sensor":
+                captured = capture_switchbot_sensor(command)
+                latest_state = nae.get_latest_state(command["plant_id"])
+                summary = format_sensor_summary(latest_state.get("sensor"))
+                action_results.append(
+                    {
+                        "type": action_type,
+                        "status": "completed",
+                        "summary": summary,
+                        "capture": {
+                            "logId": captured.get("logId"),
+                            "timestamp": captured.get("timestamp"),
+                            "temperature": captured.get("temperature"),
+                            "humidity": captured.get("humidity"),
+                        },
+                    }
+                )
+                continue
+
+            if action_type == "send_status_summary":
+                latest_state = nae.get_latest_state(command["plant_id"])
+                action_results.append(
+                    {
+                        "type": action_type,
+                        "status": "completed",
+                        "summary": format_sensor_summary(latest_state.get("sensor")),
+                        "state": latest_state,
+                    }
+                )
+                continue
+
+            if action_type == "request_watering_confirmation":
+                action_results.append(request_watering_confirmation(command, action.get("payload") or {}))
+                continue
+
+        except Exception as error:  # pragma: no cover - isolate a single action failure
+            action_results.append(
+                {
+                    "type": action_type,
+                    "status": "failed",
+                    "summary": f"action failed: {error}",
+                }
+            )
+
+    return action_results, grow_logs_to_save
+
+
+def compose_reply(
+    reply_text: str,
+    *,
+    saved_grow_logs: list[dict[str, Any]],
+    action_results: list[dict[str, Any]],
+) -> str:
+    lines = [reply_text.strip() or "確認しました。"]
+    action_summaries: list[str] = []
+    for result in action_results:
+        summary = str(result.get("summary") or "").strip()
+        if not summary:
+            continue
+        if result.get("type") == "append_grow_log":
+            continue
+        if result.get("status") == "rejected":
+            continue
+        if summary in lines[0] or summary in action_summaries:
+            continue
+        action_summaries.append(summary)
+    if action_summaries:
+        lines.extend(["", *action_summaries[:3]])
+    if saved_grow_logs:
+        lines.extend(["", f"記録しました: {len(saved_grow_logs)}件"])
+    return trim_reply("\n".join(lines), CONFIG.max_reply_chars)
+
+
+def send_reply_with_action_results(
+    command: dict[str, Any],
+    reply_text: str,
+    action_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    image_urls = [
+        str(item.get("imageUrl"))
+        for item in action_results
+        if item.get("status") == "completed" and item.get("type") == "capture_image" and item.get("imageUrl")
+    ]
+    if not image_urls:
+        return send_reply(command, reply_text)
+
+    messages: list[dict[str, str]] = [{"type": "text", "text": reply_text}]
+    for image_url in image_urls[:4]:
+        messages.append(
+            {
+                "type": "image",
+                "originalContentUrl": image_url,
+                "previewImageUrl": image_url,
+            }
+        )
+    return send_line_messages(command, messages)
+
+
+def deterministic_result(command: dict[str, Any]) -> dict[str, Any] | None:
     command_type = command["command_type"]
     payload = command.get("payload") or {}
 
@@ -225,30 +1193,49 @@ def deterministic_reply(command: dict[str, Any]) -> str | None:
         result = payload.get("confirmationResult")
         if isinstance(result, dict) and result.get("matched"):
             if result.get("confirmationStatus") == "approved":
-                return "水やりを承認しました。安全条件を満たせば、次の承認済み水やり実行処理でポンプを動かします。"
+                return {
+                    "replyText": "水やりを承認しました。安全条件を満たせば、次の承認済み水やり実行処理でポンプを動かします。",
+                    "growLogs": [],
+                    "actions": [],
+                    "structured": True,
+                }
             if result.get("confirmationStatus") == "rejected":
-                return "水やりは見送りとして記録しました。"
-        return "確認待ちの水やりは見つかりませんでした。"
+                return {
+                    "replyText": "水やりは見送りとして記録しました。",
+                    "growLogs": [],
+                    "actions": [],
+                    "structured": True,
+                }
+        return {
+            "replyText": "確認待ちの水やりは見つかりませんでした。",
+            "growLogs": [],
+            "actions": [],
+            "structured": True,
+        }
 
     if command_type == "memo":
         text = command["command_text"].strip()
         memo_text = text.split(":", 1)[1].strip() if ":" in text else text
-        nae.append_grow_log(
-            {
-                "plantId": command["plant_id"],
-                "logKind": "observation",
-                "actorType": "human",
-                "actorId": command.get("source_user_id") or "line",
-                "summary": memo_text or text,
-                "detail": {
-                    "source": "line",
-                    "commandId": command["command_id"],
-                    "rawText": text,
-                },
-                "correlationId": command["command_id"],
-            }
-        )
-        return f"メモしました: {memo_text or text}"
+        return {
+            "replyText": f"メモしました: {memo_text or text}",
+            "growLogs": [
+                {
+                    "plantId": command["plant_id"],
+                    "logKind": "observation",
+                    "actorType": "human",
+                    "actorId": command.get("source_user_id") or "line",
+                    "summary": memo_text or text,
+                    "detail": {
+                        "source": "line",
+                        "commandId": command["command_id"],
+                        "rawText": text,
+                    },
+                    "correlationId": command["command_id"],
+                }
+            ],
+            "actions": [],
+            "structured": True,
+        }
 
     return None
 
@@ -274,11 +1261,22 @@ def send_reply(command: dict[str, Any], reply_text: str) -> dict[str, Any]:
     return nae.send_line_push_message(recipient_id, reply_text)
 
 
-def mark_completed(command: dict[str, Any], reply_text: str, line_response: dict[str, Any]) -> None:
+def mark_completed(
+    command: dict[str, Any],
+    reply_text: str,
+    line_response: dict[str, Any],
+    saved_grow_logs: list[dict[str, Any]],
+    structured: bool,
+    action_results: list[dict[str, Any]] | None = None,
+) -> None:
+    action_results = action_results or []
     note = json.dumps(
         {
             "reply": reply_text,
             "lineResponse": line_response,
+            "savedGrowLogIds": [item.get("growLogId") for item in saved_grow_logs],
+            "actionResults": action_results,
+            "structuredOpenClawResponse": structured,
         },
         ensure_ascii=False,
     )
@@ -295,6 +1293,9 @@ def mark_completed(command: dict[str, Any], reply_text: str, line_response: dict
                 "commandId": command["command_id"],
                 "commandType": command["command_type"],
                 "lineResponse": line_response,
+                "savedGrowLogIds": [item.get("growLogId") for item in saved_grow_logs],
+                "actionResults": action_results,
+                "structuredOpenClawResponse": structured,
             },
             "correlationId": command["command_id"],
         }
@@ -307,14 +1308,38 @@ def mark_failed(command: dict[str, Any], error: Exception) -> None:
 
 def process_command(command: dict[str, Any]) -> dict[str, Any]:
     try:
-        reply_text = deterministic_reply(command)
-        if reply_text is None:
+        if is_camera_snapshot_request(command):
+            return process_camera_snapshot_command(command)
+        result = deterministic_result(command)
+        if result is None:
             context = load_recent_context(command["plant_id"])
             prompt = build_openclaw_prompt(command, context)
-            reply_text = run_openclaw(prompt)
-        line_response = send_reply(command, reply_text)
-        mark_completed(command, reply_text, line_response)
-        return {"commandId": command["command_id"], "status": "completed", "reply": reply_text}
+            raw_reply = run_openclaw(prompt)
+            result = parse_openclaw_response(raw_reply, command, context.get("sowing"))
+        action_results, action_grow_logs = execute_actions(command, result.get("actions") or [])
+        grow_logs = dedupe_grow_logs([*action_grow_logs, *result["growLogs"]])
+        saved_grow_logs = append_extracted_grow_logs(grow_logs)
+        reply_text = compose_reply(
+            result["replyText"],
+            saved_grow_logs=saved_grow_logs,
+            action_results=action_results,
+        )
+        line_response = send_reply_with_action_results(command, reply_text, action_results)
+        mark_completed(
+            command,
+            reply_text,
+            line_response,
+            saved_grow_logs,
+            bool(result.get("structured")),
+            action_results,
+        )
+        return {
+            "commandId": command["command_id"],
+            "status": "completed",
+            "reply": reply_text,
+            "savedGrowLogs": len(saved_grow_logs),
+            "actionResults": action_results,
+        }
     except Exception as error:  # pragma: no cover - defensive command isolation
         mark_failed(command, error)
         return {"commandId": command["command_id"], "status": "failed", "error": str(error)}

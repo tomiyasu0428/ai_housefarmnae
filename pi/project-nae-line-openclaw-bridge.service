@@ -8,4 +8,6 @@ Type=oneshot
 WorkingDirectory=%h/project-nae
 EnvironmentFile=-%h/project-nae/config/line-webhook.env
 EnvironmentFile=-%h/project-nae/config/line-report.env
+EnvironmentFile=-%h/project-nae/config/camera-capture.env
+EnvironmentFile=-%h/project-nae/config/switchbot-capture.env
 ExecStart=/usr/bin/python3 %h/project-nae/services/process_line_openclaw_commands.py

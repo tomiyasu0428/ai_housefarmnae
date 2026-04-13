@@ -374,7 +374,27 @@ def classify_line_text_message(text: str) -> dict[str, Any]:
             command_type = "action_request"
             priority = 85
             requires_confirmation = True
-        elif contains_any("状態", "様子", "いまどう", "今どう", "元気", "今日の状態", "どう？", "どう?"):
+        elif contains_any(
+            "状態",
+            "様子",
+            "いまどう",
+            "今どう",
+            "元気",
+            "今日の状態",
+            "どう？",
+            "どう?",
+            "温度",
+            "気温",
+            "湿度",
+            "温湿度",
+            "センサー",
+            "室温",
+            "発芽",
+            "あと何日",
+            "積算温度",
+            "GDD",
+            "gdd",
+        ):
             command_type = "status_query"
             priority = 55
             requires_confirmation = False

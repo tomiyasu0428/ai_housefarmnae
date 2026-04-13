@@ -2,7 +2,7 @@
 
 - Status: `CURRENT`
 - Role: プロジェクト全体の更新履歴の正本
-- Last reviewed: `2026-04-10`
+- Last reviewed: `2026-04-13`
 - Read after: [README.md](/Users/tomiyasuhiroki/Desktop/開発/AI栽培/README.md)
 
 # Project Nae Update Log
@@ -16,6 +16,80 @@
 - 変更内容は「実装」「設定」「運用」「未完了」に分ける
 - 実際に反映できたものと、ローカルだけの変更を分けて書く
 - 関連ファイルやサービス名を短く添える
+
+---
+
+## 2026-04-13
+
+### 運用
+
+- LINE webhook 未応答を調査
+  - Raspberry Pi の `project-nae-line-webhook.service` / `project-nae-line-openclaw-bridge.timer` / `project-nae-cloudflared-quick-tunnel.service` は active
+  - Pi 側 SQLite では `2026-04-12T10:11:06Z` 以降の `line_webhook_events` がなく、`agent_command_queue` は全件 `completed` で詰まりなし
+  - quick tunnel は `2026-04-13 07:08 JST` の起動で新しいURLに変わっており、直接 `/health` と pending command API は 200 を返すことを確認
+  - Cloudflare Worker の `PI_FORWARD_URL` secret を現在の quick tunnel `/api/line/webhook` に更新
+  - Wrangler secret change deployment が `2026-04-13T11:31:20Z` に作成されたことを確認
+- バジル発芽予測の積算温度モデルを追加
+  - `process_line_openclaw_commands.py` と `send_line_report.py` に `basil-germination-temperature-sum-v1` を追加
+  - SwitchBot 室温の日平均を単純合算し、仮目安レンジ `80〜120℃日`、中心 `100℃日` で「あと何日くらい」を出す
+  - 有効積算温度/GDDは運用表示とOpenClaw contextから外し、単純積算温度だけに整理
+  - LINE分類に `発芽` / `あと何日` / `積算温度` / `GDD` を追加
+  - Pi本番DBで `observedCelsiusDays=74.3` / `estimatedDaysRemaining=2` / range `1〜3日` を確認
+  - `send_line_report.py --dry-run --report-type status_snapshot` で「発芽予測: 積算温度 74.3℃日、あと約2日」が入ることを確認
+  - Pi本番へ3ファイルを反映し、`project-nae-line-webhook.service` を再起動。bridge手動起動は `claimed=0` / `failed=0`
+
+---
+
+## 2026-04-12
+
+### 実装
+
+- Pi 側 `run_watering_agent_cycle.py` の定期水やり判断に OpenClaw / ChatGPT 画像所見生成を接続
+  - `GET /api/agent/state/latest` で最新センサー・画像・水やり状態を取得
+  - 最新 top / side / latest 画像参照を OpenClaw prompt に渡す
+  - OpenClaw の返す `openClawAssessment` を `POST /api/agent/decisions/watering` に添付
+  - 画像が無い、または OpenClaw が失敗した場合は従来のローカル安全ルールにフォールバック
+  - `--no-openclaw-assessment` と `PROJECT_NAE_AGENT_OPENCLAW_ASSESSMENT=0` を追加
+- LINE の `status_query` 応答を調整
+  - `今どう` / `どうなってる` / `様子` などは機械的な定期レポートではなく、ざっくり状況・いま気にしていること・気分/姿勢を短く返すようにした
+  - 返信は2〜4文、180文字程度に抑え、自然な会話文にする
+  - 定期レポート `send_line_report.py` は従来どおりレポート用途として維持
+  - 隠れた内部思考ではなく、ユーザーに共有できる判断メモやムードとして表現するよう制約を追加
+- LINE の画像リクエスト応答を OpenClaw コメント付きに変更
+  - `画像見せて` / `写真送って` / `カメラ撮って` などでは、撮影直後の画像をOpenClawに見せて短いコメントを作る
+  - 画像コメント生成に失敗した場合は従来の固定文 + 画像送信へフォールバック
+  - コメントは2〜3文、160文字程度に制限
+
+### 検証
+
+- `python -m py_compile pi/run_watering_agent_cycle.py`
+- `build_decision_payload` をモック OpenClaw 評価で確認
+  - 画像参照ありの場合は `openClawAssessment` が payload に入る
+  - 画像参照なしの場合はローカルルールのみへフォールバック
+  - `PROJECT_NAE_AGENT_OPENCLAW_ASSESSMENT=0` 相当では評価を無効化
+- Raspberry Pi 実機で `run_watering_agent_cycle.py --plant-id basil-001 --confirm-dry-run --execute-dry-run` を確認
+  - OpenClaw assessment は `status=completed` / `imageRefCount=1`
+  - 最新 top 画像を読み、容器上部がフタで覆われていて土表面・発芽状況を確認できないという所見を返した
+  - 土壌水分未取得と画像遮蔽により `decisionType=check`
+  - `water` ではないため LINE 確認作成とポンプ実行はなし
+- Raspberry Pi 実機の一時SQLiteで `今どうなってる？` の LINE bridge dry-run を確認
+  - 返信は播種後2日目、気温、最新画像、土壌水分未取得、フタ越しで土や芽が確認できないことを短く含んだ
+  - 「今気にしているのは判断材料が足りないこと」「今はちょっと慎重に見ている」という姿勢を返した
+  - `savedGrowLogs=0` / `actionResults=[]` で、状態質問として処理された
+- Raspberry Pi 実機の一時SQLiteで `現在の写真を取得してコメント付きで送って` の LINE bridge dry-run を確認
+  - 実カメラ撮影後、OpenClawが撮影画像に対して「土の表面は見えていて、芽はまだ確認できない」とコメント
+  - dry-run のためLINE送信はせず、生成された text + image message payload を確認
+  - 撮影画像URLは quick tunnel `/media/.../2026-04-12_190831_resized.jpg`
+
+### 運用
+
+- Raspberry Pi 実機に Airtable 同期を反映
+  - `sync_airtable_records.py` を `~/project-nae/services/` に配置
+  - `project-nae-airtable-sync.timer` を有効化し、毎時20分に同期
+  - `project-nae-daily-summary-sync.timer` を有効化し、毎日00:20に前日サマリーを生成・同期
+  - 初回同期で `grow_logs` 19件を Airtable `Nae Logs` に作成
+  - `2026-04-11` の `daily_aggregates` 1件を Airtable `Daily Summaries` に作成
+  - 再実行時に同期対象が空になることを確認し、`airtable_sync_state` による重複防止を確認
 
 ---
 
@@ -73,6 +147,42 @@
   - `openclaw agent --agent main` にLINE返信生成を依頼
   - LINE pushで返答し、commandを completed / failed に更新
   - webhook receiverとは分離し、LINE webhook応答遅延や重複配送を避ける
+- LINEを栽培日誌入力として使うため、OpenClaw返信を構造化JSONに変更
+  - `reply` をLINE返信として使用
+  - `growLogs` を検証して `grow_logs` に保存
+  - 種まき、発芽、葉の状態、異常、作業メモ、手動水やり、土の湿り具合、置き場所変更を保存対象にする
+  - 保存した件数をLINE返信に追記
+  - 構造化に失敗した場合は返信のみ行い、DB保存はしないフォールバックを追加
+- 播種日と播種後日数を栽培文脈に追加
+  - `detail.eventType='sowing'` または `detail.phase='sown'` のログに `sownAt` と `daysSinceSowing=0` を自動補完
+  - 既存の播種ログから `context.sowing` を作成し、OpenClawへ渡す
+  - 播種後の観察ログには `sownAt` と `daysSinceSowing` を補完
+- LINEからのUSBカメラ即時撮影リクエストに対応
+  - `画像見せて` / `写真送って` / `カメラ撮って` などをbridge側で検出
+  - OpenClawを待たずに `capture_usb_camera.py` を実行
+  - 撮影画像を `image_metadata` に保存
+  - R2 URLがあれば優先し、無い場合は現在のquick tunnel `/media/...` URLを生成
+  - LINEへテキスト + image message を送る
+  - bridge service が `camera-capture.env` も読むように更新
+- SwitchBot温湿度をAI会話文脈に接続
+  - Pi本番に `capture_switchbot_reading.py` と `project-nae-switchbot-capture.service` / `.timer` を反映
+  - `switchbot-capture.env` をPi本番に作成し、Hub 2を温湿度取得対象に設定
+  - `project-nae-switchbot-capture.timer` を毎時05分で有効化
+  - 手動取得で `temperature=22.5` / `humidity=57.0` を `sensor_logs` に保存
+  - `get_latest_state("basil-001")` の `latestState.sensor` にSwitchBot温湿度が入ることを確認
+  - `温度` / `湿度` / `温湿度` / `センサー` / `室温` をLINEの `status_query` に分類
+  - OpenClaw promptにセンサー質問時は `latestState.sensor` を優先して具体値を答える制約を追加
+- LINE to OpenClaw bridge を action JSON 方式へ拡張
+  - OpenClaw出力を `reply` / `actions` / `growLogs` に変更
+  - Pi側許可actionは `append_grow_log` / `capture_image` / `read_sensor` / `send_status_summary` / `request_watering_confirmation`
+  - `execute_watering` / SwitchBot Plug直接ON/OFF / 設定変更 / 削除系actionは拒否
+  - `read_sensor` actionでSwitchBot温湿度を即時取得し、SQLite保存後にLINE返答へ反映
+  - bridge service が `switchbot-capture.env` も読むように更新
+- LINE定期状態レポートをOpenClaw所見つきに拡張
+  - `send_line_report.py` の `status_snapshot` で、センサー・画像・水やり・播種コンテキスト・直近 `grow_logs` をOpenClawへ渡す
+  - OpenClawが「播種後日数、最新作業ログ、AIの短い所見」を含むLINE本文を生成
+  - OpenClaw失敗時は従来の数値テンプレートへフォールバック
+  - `PROJECT_NAE_REPORT_OPENCLAW=0` でAI所見を無効化可能
 - LINE受信時の既定 `plant_id` を `PROJECT_NAE_PLANT_ID` から読むように変更
   - Pi本番では `PROJECT_NAE_PLANT_ID=basil-001` を設定
   - LINE質問が `default` ではなく、バジルの画像・grow log文脈を読むように修正
@@ -202,10 +312,70 @@
   - pending command が0件であることを確認
   - `project-nae-line-openclaw-bridge.timer` を `enabled` / `active` に変更
   - 手動実行で `claimed=0` を確認
+- 一時SQLiteで LINE journal extraction を確認
+  - OpenClaw応答をモックし、`growLogs` 1件を `grow_logs` に保存
+  - LINE返信ログも `log_kind=report` で保存
+  - command が completed になり、結果に `savedGrowLogs=1` が出ることを確認
+- 一時SQLiteで播種後日数の補完を確認
+  - 播種ログに `sownAt=2026-04-10T12:00:00Z` と `daysSinceSowing=0` が入ることを確認
+  - 2日後の未発芽ログに `daysSinceSowing=2` が入ることを確認
+- Raspberry Pi 実機でUSBカメラ即時撮影を確認
+  - `capture_usb_camera.py --plant-id basil-001` で撮影成功
+  - resized画像が `/media/...jpg` 経由でJPEGとして読めることを確認
+  - 一時SQLite + dry-runで `画像見せて` commandを処理
+  - 実撮影、公開URL生成、LINE text + image messages生成、command completed を確認
+- USBカメラのぼやけ原因を確認
+  - `/dev/video0` は `UVC Camera (046d:0825)`
+  - カメラは 1280x720 / 1280x960 に対応
+  - 既定実行では `YUYV 640x480` に落ちていた
+  - Pi本番 `config/camera-capture.env` を作成し、`mjpeg` / `1280x720` / resized `1024` を固定
+  - 1280x720撮影は成功したが、ピントの甘さは残るため、固定焦点または最短撮影距離の影響が濃厚
+- Raspberry Pi 実機でSwitchBot温湿度文脈を確認
+  - `sensor_logs` はHub 2の温湿度行だけに整理
+  - `project-nae-switchbot-capture.timer` / `project-nae-line-openclaw-bridge.timer` / `project-nae-line-webhook.service` はactive
+  - `温度は？` / `湿度どう？` / `センサー値教えて` が `status_query` になることをローカルとPiで確認
+- Raspberry Pi 実機で LINE action JSON bridge を確認
+  - 最新 `process_line_openclaw_commands.py` と `project-nae-line-openclaw-bridge.service` をPiへ反映
+  - `python3 -m py_compile` でPi上の構文チェック成功
+  - 一時SQLite + dry-run + 実SwitchBot credentialsで `read_sensor` action を実行
+  - `temperature=22.7` / `humidity=57.0` を取得し、LINE返信文に反映されることを確認
+  - 実OpenClawでも `温度を最新取得して` から `read_sensor` action が返り、実SwitchBot取得まで成功
+  - 本番DBは汚さず `/tmp/project-nae-line-action-test-5.sqlite` と `/tmp/project-nae-line-action-openclaw.sqlite` で検証
+  - 本番 bridge service の手動起動は `claimed=0` / `failed=0` で正常終了
+- Raspberry Pi 実機で OpenClaw 定期状態レポートを確認
+  - 最新 `send_line_report.py` と `project-nae-line-report.service` をPiへ反映
+  - `python3 -m py_compile` でPi上の構文チェック成功
+  - `send_line_report.py --dry-run --report-type status_snapshot` で実OpenClawレポート生成成功
+  - 生成内容に播種後0日目、直近作業ログ、温湿度、画像時刻、水やり状況、短い所見が含まれることを確認
+  - LINE画像メッセージ添付も維持
+- JST基準の日付解釈に修正
+  - `process_line_openclaw_commands.py` と `send_line_report.py` の播種後日数計算をUTC日付ではなくローカル暦日基準に変更
+  - OpenClaw prompt/context に `localCreatedAt` / `localCreatedDate` / `localDate` を追加
+  - `今日/昨日/明日` はJST基準で解釈するように明記
+  - Pi一時DB + 実OpenClawで `今どんな感じ？` が「昨日播種」「播種後1日目」と返ることを確認
+  - 定期状態レポートdry-runでも「昨日播種」「播種後1日目」と出ることを確認
+- Raspberry Pi 実機でカメラ3時間ごとtimerを有効化
+  - `project-nae-camera-capture.service` / `.timer` をPiへ配置
+  - 手動起動で `2026-04-11 06:40:12 JST` の画像保存に成功
+  - `project-nae-camera-capture.timer` を `enabled` / `active` に変更
+  - 次回撮影は `2026-04-11 09:00:00 JST`
+- Raspberry Pi 実機の一時SQLiteで実OpenClaw journal extractionを確認
+  - 入力: `バジルの種まき完了。土を軽く湿らせた。まだ発芽なし。`
+  - OpenClawが構造化JSONを返し、`growLogs` 3件として保存
+  - 保存内訳: 播種完了、手動水やり、未発芽
+  - dry-run LINE返信に `記録しました: 3件` が付くことを確認
+  - 本番SQLiteは汚さず `/tmp/project-nae-line-journal-openclaw.sqlite` で検証
 - Raspberry Pi 実機でバジル開始前文脈を記録
   - `grow_logs` に「栽培開始前。これからバジルの種まきを行う予定」を `plant_id=basil-001` で追加
   - `get_latest_state("basil-001")` で画像あり、センサーなし、pending decisionなしを確認
   - 通常SSH `ssh tomiyasu16@raspberrypi.local` が通るように host key を登録し直した
+- LINE webhook 受信経路を再確認
+  - ユーザーの `こんばんは` はPi本番SQLiteに未到達だった
+  - LINE側Webhook endpointは登録済みかつactive
+  - LINE webhook testは当初WorkerからPi転送で `502`
+  - quick tunnel再発行によりWorker secret `PI_FORWARD_URL` が古くなっていたため、現在のPi quick tunnel `/api/line/webhook` に更新
+  - 更新後のLINE webhook testは `success=true` / `statusCode=200`
+  - `project-nae-line-webhook.service` / `project-nae-line-openclaw-bridge.timer` / `project-nae-cloudflared-quick-tunnel.service` はactive
 - `python3 -m py_compile pi/capture_usb_camera.py pi/send_line_report.py pi/line_webhook_receiver.py`
 - `python -m py_compile pi/process_line_openclaw_commands.py pi/line_webhook_receiver.py`
 - `python3 -m py_compile pi/capture_sensor_reading.py pi/send_line_report.py pi/line_webhook_receiver.py`

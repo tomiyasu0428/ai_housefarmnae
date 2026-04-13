@@ -1,5 +1,5 @@
 [Unit]
-Description=Project Nae USB camera capture
+Description=Project Nae camera capture
 After=network-online.target
 Wants=network-online.target
 

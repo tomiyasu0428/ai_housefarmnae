@@ -137,7 +137,7 @@ scheduled loop:
 
 - execute already approved `water` decisions through `POST /api/agent/watering/execute`
 - skip creating a new watering decision while another `water` decision is waiting for confirmation
-- call `POST /api/agent/decisions/watering` from the latest merged sensor state
+- read `GET /api/agent/state/latest`, ask OpenClaw / ChatGPT for an image and context assessment when images are available, then call `POST /api/agent/decisions/watering`
 - when the result is `water`, call `POST /api/agent/confirmations` to ask LINE
 - write a `system_events` summary for each run
 
@@ -147,12 +147,24 @@ approved decisions every 5 minutes so a LINE approval does not have to wait for
 the next 6-hour decision cycle. Actual pump execution is still guarded by
 `PROJECT_NAE_MIN_WATERING_INTERVAL_MIN`.
 
+OpenClaw assessment is enabled by default with `PROJECT_NAE_AGENT_OPENCLAW_ASSESSMENT=1`.
+The cycle sends the latest state plus image references to OpenClaw and submits the
+returned `openClawAssessment` to the local decision API. If OpenClaw fails or no
+image reference is available, the cycle falls back to the existing local safety
+rules without stopping the run.
+
 ### Quick examples
 
 Run the full cycle without sending LINE or turning on the pump:
 
 ```bash
 python3 run_watering_agent_cycle.py --confirm-dry-run --execute-dry-run
+```
+
+Run the decision cycle with local rules only:
+
+```bash
+python3 run_watering_agent_cycle.py --confirm-dry-run --no-openclaw-assessment
 ```
 
 Only check for approved decisions and execute them:
@@ -180,16 +192,17 @@ systemctl --user enable --now project-nae-approved-watering-executor.timer
 systemctl --user list-timers 'project-nae-*watering*' project-nae-agent-cycle.timer
 ```
 
-## USB camera capture
+## USB / RTSP camera capture
 
-`capture_usb_camera.py` captures a single frame from a UVC / USB camera on Raspberry Pi,
-saves both the original image and a resized image locally, and records both rows in
-local SQLite `image_metadata`. When Cloudflare is configured, it also uploads the
-resized image to R2 and stores the returned `r2_key` / `r2_url`.
+`capture_usb_camera.py` captures a single frame from a UVC / USB camera or an
+RTSP camera such as ATOM Cam on Raspberry Pi, saves both the original image and
+a resized image locally, and records both rows in local SQLite `image_metadata`.
+When Cloudflare is configured, it also uploads the resized image to R2 and
+stores the returned `r2_key` / `r2_url`.
 
 ### Responsibilities
 
-- capture from `/dev/video*` using `ffmpeg`
+- capture from `/dev/video*` or `rtsp://...` using `ffmpeg`
 - save `{timestamp}_original.jpg` and `{timestamp}_resized.jpg`
 - insert original and resized metadata rows into SQLite
 - upload the resized image to Cloudflare R2 through the Worker upload endpoint
@@ -205,6 +218,18 @@ Example:
 ```bash
 sudo apt install -y ffmpeg
 python3 capture_usb_camera.py --plant-id basil-001
+```
+
+ATOM Cam example:
+
+```bash
+python3 capture_usb_camera.py \
+  --plant-id basil-001 \
+  --camera-name atom_cam \
+  --angle side \
+  --camera-device 'rtsp://user:password@192.168.1.50/live' \
+  --input-format '' \
+  --analysis-version atom-cam-rtsp-v1
 ```
 
 ### Expected deploy layout on Raspberry Pi
@@ -330,6 +355,43 @@ curl -X POST http://127.0.0.1:8788/api/agent/commands/status \
 builds a compact Project Nae context, asks OpenClaw for a LINE reply, sends the
 reply via LINE push, and marks the command completed.
 
+OpenClaw is asked to return structured JSON with:
+
+- `reply`: the Japanese LINE reply
+- `actions`: optional allowed operations for the Pi to execute
+- `growLogs`: optional cultivation journal entries to save into SQLite
+
+This makes LINE work as the cultivation journal input surface. For example,
+when the user writes that basil seeds were sown, germination started, leaves
+look weak, soil was moistened, or the pot was moved, the bridge validates the
+structured `growLogs` payload and saves it to `grow_logs`. The saved journal
+then becomes part of the context for later OpenClaw replies and watering
+decisions.
+
+The bridge only executes an allowlist of actions:
+
+- `append_grow_log`: save a validated cultivation journal entry
+- `capture_image`: take a fresh camera image and return it on LINE
+- `read_sensor`: fetch the latest SwitchBot temperature / humidity and save it
+- `send_status_summary`: summarize the current sensor-backed state
+- `request_watering_confirmation`: create a LINE confirmation for a watering decision
+
+Watering execution, SwitchBot Plug on/off, settings changes, and deletion are
+not valid LINE/OpenClaw actions. Those stay behind the existing decision,
+confirmation, and safety-guard APIs.
+
+Sowing logs are also used as the growth-day anchor. When a `growLogs` item has
+`detail.eventType = "sowing"` or `detail.phase = "sown"`, the bridge fills
+`detail.sownAt` and `detail.daysSinceSowing = 0` if OpenClaw omits them. Later
+observation logs are enriched with `sownAt` and `daysSinceSowing` from the first
+sowing log, so OpenClaw can reason about germination and care by day count.
+
+Camera snapshot requests are handled directly by the bridge before asking
+OpenClaw. Messages such as `画像見せて`, `写真送って`, or `カメラ撮って`
+run `capture_usb_camera.py`, save the fresh image to `image_metadata`, build a
+public `/media/...` URL from the current tunnel, and send a LINE image message.
+This returns the current camera frame instead of only the latest stored image.
+
 It is intentionally separate from the webhook receiver so LINE webhook handling
 stays fast and OpenClaw latency does not cause duplicate webhook delivery.
 
@@ -355,6 +417,8 @@ Optional settings:
 - `PROJECT_NAE_OPENCLAW_BIN`: default `openclaw`
 - `PROJECT_NAE_OPENCLAW_AGENT`: default `main`
 - `PROJECT_NAE_OPENCLAW_TIMEOUT_SEC`: default `180`
+- `PROJECT_NAE_CAMERA_CAPTURE_TIMEOUT_SEC`: default `60`
+- `PROJECT_NAE_SWITCHBOT_TIMEOUT_SEC`: default `15`
 - `PROJECT_NAE_LINE_COMMAND_MAX_PER_RUN`: default `3`
 - `PROJECT_NAE_LINE_COMMAND_MAX_REPLY_CHARS`: default `1200`
 - `PROJECT_NAE_LINE_COMMAND_DRY_RUN`: set `1` to complete commands without sending LINE
@@ -660,10 +724,14 @@ periodically".
 ### Responsibilities
 
 - read latest sensor, watering, and image state from SQLite
-- generate a templated `status_snapshot`, `daily_summary`, or `camera_missing` message
+- generate a `status_snapshot`, `daily_summary`, or `camera_missing` message
+- for `status_snapshot`, pass sensor/image/watering state plus sowing context and recent `grow_logs` to OpenClaw for a short field-agent style report
 - send the message with LINE Messaging API push
 - attach the latest image automatically, preferring `r2_url` and falling back to a local public media URL
 - store idempotent send history in local SQLite `line_report_history`
+
+If OpenClaw is unavailable, `status_snapshot` falls back to the older templated
+numeric report instead of failing the scheduled LINE send.
 
 ### Quick example
 
@@ -698,7 +766,7 @@ systemctl --user list-timers project-nae-line-report.timer
 - Airtable sync timer: every hour
 - camera timer: every 3 hours
 - LINE report timer: 07:00 / 12:00 / 18:00 JST
-- when OpenClaw later generates richer text, reuse `send_line_report.py --message-text "..."` and keep the same LINE delivery path
+- set `PROJECT_NAE_REPORT_OPENCLAW=0` to temporarily return to the pure template report
 
 If the latest image row already has `r2_url`, `send_line_report.py` uses it directly.
 If not, and `PROJECT_NAE_PUBLIC_BASE_URL` is not set, it will try to read the latest
