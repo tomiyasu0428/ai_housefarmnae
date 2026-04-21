@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Project Nae strawberry ATOM camera capture every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:05:00
+Persistent=true
+Unit=project-nae-camera-capture-strawberry.service
+
+[Install]
+WantedBy=timers.target

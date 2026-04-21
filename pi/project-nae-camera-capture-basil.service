@@ -1,0 +1,9 @@
+[Unit]
+Description=Project Nae basil USB camera capture
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/project-nae/config/camera-capture-basil-001.env
+ExecStart=/usr/bin/python3 %h/project-nae/services/capture_usb_camera.py

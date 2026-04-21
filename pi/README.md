@@ -12,13 +12,13 @@
 `capture_sensor_reading.py` fetches one JSON reading from a local sensor endpoint
 and stores it in local SQLite `sensor_logs`.
 
-Current deployment uses SwitchBot only. ESP32 soil moisture / light capture is
-kept as an optional future path and should not be enabled until the ESP32 is
-installed.
+Current deployment uses ESP32 for soil moisture and SwitchBot for temperature /
+humidity. ESP32 light capture remains optional until a light sensor is connected.
 
-Planned sensor paths:
+Sensor paths:
 
-- ESP32: soil moisture and light
+- ESP32: soil moisture
+- ESP32 later: light
 - SwitchBot 温湿度センサー + Hub Mini: temperature and humidity
 
 ### Responsibilities
@@ -48,7 +48,7 @@ Any subset of these numeric fields is accepted:
 python3 capture_sensor_reading.py \
   --plant-id basil-001 \
   --device-id esp32-001 \
-  --sensor-url http://esp32-project-nae.local/sensor
+  --sensor-url http://esp32-project-nae.local/soil.json
 ```
 
 SwitchBot values can also be captured through a small local adapter endpoint that returns
@@ -108,21 +108,24 @@ systemctl --user enable --now project-nae-switchbot-capture.timer
 systemctl --user list-timers project-nae-switchbot-capture.timer
 ```
 
-### Optional ESP32 capture with systemd timer
+### Hourly ESP32 capture with systemd timer
 
-Do not enable this timer until the ESP32 soil moisture / light device is installed.
-If it was enabled during testing, disable it with:
-
-```bash
-systemctl --user disable --now project-nae-sensor-capture.timer
-```
+The current ESP32 firmware exposes readings at `/soil.json`. The updated
+firmware also exposes the same payload at `/sensor`, but the Pi config uses
+`/soil.json` so existing flashed devices can start capturing without a reflash.
 
 1. Copy `capture_sensor_reading.py` to `~/project-nae/services/`
 2. Copy `sensor-capture.env.example` to `~/project-nae/config/sensor-capture.env`
 3. Fill `PROJECT_NAE_PLANT_ID`, `PROJECT_NAE_SENSOR_DEVICE_ID`, `PROJECT_NAE_SENSOR_SOURCE`, and `PROJECT_NAE_SENSOR_URL`
 4. Copy `project-nae-sensor-capture.service` and `project-nae-sensor-capture.timer`
    to `~/.config/systemd/user/`
-5. After the ESP32 is installed, run:
+5. Verify one manual read before enabling the timer:
+
+```bash
+python3 ~/project-nae/services/capture_sensor_reading.py
+```
+
+6. Enable the timer:
 
 ```bash
 systemctl --user daemon-reload
@@ -204,6 +207,8 @@ stores the returned `r2_key` / `r2_url`.
 
 - capture from `/dev/video*` or `rtsp://...` using `ffmpeg`
 - save `{timestamp}_original.jpg` and `{timestamp}_resized.jpg`
+- optionally crop the resized/uploaded image while preserving the original frame
+- optionally process the resized/uploaded image with OpenCV CLAHE and light sharpening
 - insert original and resized metadata rows into SQLite
 - upload the resized image to Cloudflare R2 through the Worker upload endpoint
 - append `system_events` for capture success / failure
@@ -212,12 +217,43 @@ stores the returned `r2_key` / `r2_url`.
 
 - Raspberry Pi side database initialized with `db/sqlite/schema.sql`
 - `ffmpeg` installed
+- `python3-opencv` installed when `PROJECT_NAE_IMAGE_PROCESSOR=opencv`
 
 Example:
 
 ```bash
 sudo apt install -y ffmpeg
 python3 capture_usb_camera.py --plant-id basil-001
+```
+
+Crop example for a camera frame where the plant is in a known region:
+
+```bash
+python3 capture_usb_camera.py \
+  --plant-id basil-001 \
+  --crop-x 0 \
+  --crop-y 0 \
+  --crop-width 960 \
+  --crop-height 960 \
+  --resized-width 960
+```
+
+The crop is applied only to `{timestamp}_resized.jpg` and the uploaded R2 image.
+`{timestamp}_original.jpg` remains unchanged, which keeps the raw camera evidence
+available when an AI judgment needs to be audited.
+
+OpenCV enhancement example:
+
+```bash
+python3 capture_usb_camera.py \
+  --plant-id basil-001 \
+  --crop-x 235 \
+  --crop-y 145 \
+  --crop-width 640 \
+  --crop-height 640 \
+  --image-processor opencv \
+  --opencv-clahe-clip-limit 1.25 \
+  --opencv-sharpen-amount 0.15
 ```
 
 ATOM Cam example:
@@ -237,7 +273,8 @@ python3 capture_usb_camera.py \
 ```text
 ~/project-nae/
   config/
-    camera-capture.env
+    camera-capture-basil-001.env
+    camera-capture-strawberry-001.env
   db/
     project-nae.sqlite
   media/
@@ -246,20 +283,39 @@ python3 capture_usb_camera.py \
     capture_usb_camera.py
 ```
 
-### Three-hour capture with systemd timer
+### Six-hour capture with systemd timer
+
+For the current two-camera setup, run one timer per plant/camera:
+
+- Basil: Raspberry Pi USB camera, `camera=pi_cam`, `angle=top`
+- Strawberry: ATOM Cam RTSP, `camera=atom_cam`, `angle=side`
 
 1. Copy `capture_usb_camera.py` to `~/project-nae/services/`
-2. Copy `camera-capture.env.example` to `~/project-nae/config/camera-capture.env`
-3. Fill `PROJECT_NAE_PLANT_ID`, camera settings, and the Worker upload URL/token
-4. Copy `project-nae-camera-capture.service` and `project-nae-camera-capture.timer`
-   to `~/.config/systemd/user/`
+2. Copy the two env examples:
+
+```bash
+cp camera-capture-basil-001.env.example ~/project-nae/config/camera-capture-basil-001.env
+cp camera-capture-strawberry-001.env.example ~/project-nae/config/camera-capture-strawberry-001.env
+```
+
+3. Fill each file's camera settings and the Worker upload URL/token. For the USB
+   camera, `1280x960` capture with `PROJECT_NAE_RESIZED_WIDTH=1280` gives better
+   inspection frames than the earlier `1280x720` capture resized to `1024px`.
+   If the plant is consistently off-center, set `PROJECT_NAE_IMAGE_CROP_X`,
+   `PROJECT_NAE_IMAGE_CROP_Y`, `PROJECT_NAE_IMAGE_CROP_WIDTH`, and
+   `PROJECT_NAE_IMAGE_CROP_HEIGHT` to crop the resized/uploaded image.
+4. Copy the two service/timer pairs to `~/.config/systemd/user/`
 5. Run:
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now project-nae-camera-capture.timer
-systemctl --user list-timers project-nae-camera-capture.timer
+systemctl --user enable --now project-nae-camera-capture-basil.timer
+systemctl --user enable --now project-nae-camera-capture-strawberry.timer
+systemctl --user list-timers 'project-nae-camera-capture-*'
 ```
+
+The basil timer runs at `00,06,12,18:00`; the strawberry timer runs at
+`00,06,12,18:05` to avoid simultaneous camera work.
 
 ## LINE webhook receiver
 
@@ -283,6 +339,12 @@ that have already been verified and forwarded by Cloudflare Workers.
 - expose `POST /api/agent/grow-logs`
 - expose `GET /media/...` for locally stored images under `PROJECT_NAE_MEDIA_ROOT`
 - expose `GET /health`
+
+LINE text routing uses `PROJECT_NAE_PLANT_ID` as the default plant, but messages
+that mention `イチゴ` / `いちご` / `苺` / `strawberry` are routed to
+`strawberry-001`, and messages that mention `バジル` / `basil` are routed to
+`basil-001`. If one message clearly mentions multiple plants, it stays on the
+default plant for now.
 
 ### Expected deploy layout on Raspberry Pi
 
@@ -318,6 +380,63 @@ systemctl --user enable --now project-nae-line-webhook.service
 ```bash
 curl http://127.0.0.1:8788/health
 ```
+
+### Mobile viewer
+
+`line_webhook_receiver.py` also serves a small smartphone-friendly viewer:
+
+- `GET /view`
+- `GET /api/view/state`
+- `POST /api/view/capture`
+
+Set a random token in `~/project-nae/config/line-webhook.env` before exposing
+the service through Cloudflare Tunnel:
+
+```bash
+PROJECT_NAE_VIEW_TOKEN=<long-random-token>
+PROJECT_NAE_VIEW_CAPTURE_TIMEOUT_SEC=60
+```
+
+Open the viewer from a phone:
+
+```text
+https://<pi-public-endpoint>/view?token=<long-random-token>
+```
+
+You can also ask LINE for the link. Send a message such as:
+
+```text
+閲覧URL送って
+```
+
+The LINE bridge replies with the `/view?token=...` URL. It uses
+`PROJECT_NAE_PUBLIC_BASE_URL` when set, otherwise it reads the latest
+`trycloudflare.com` URL from the quick tunnel log.
+
+The page shows the latest camera image, soil moisture, temperature, humidity,
+light, latest image time, latest sensor time, and 24-hour watering count. The
+`撮影` button calls `capture_usb_camera.py`, records the new image in SQLite,
+and refreshes the page state.
+
+### LINE rich menu
+
+`setup_line_rich_menu.py` creates a two-button LINE rich menu:
+
+- `VIEW PLANTS`: opens the mobile viewer URL
+- `GET PHOTO`: sends `画像見せて`, which the LINE bridge handles by capturing
+  and replying with a fresh camera image
+
+Run it on Raspberry Pi after `PROJECT_NAE_PUBLIC_BASE_URL`,
+`PROJECT_NAE_VIEW_TOKEN`, and `LINE_CHANNEL_ACCESS_TOKEN` are configured:
+
+```bash
+cd ~/project-nae
+python3 services/setup_line_rich_menu.py
+```
+
+The script generates `~/project-nae/assets/line-rich-menu-project-nae.png`,
+creates the rich menu through the LINE Messaging API, uploads the image, and
+sets it as the default rich menu for all users.
 
 ### Pending commands for OpenClaw
 
@@ -385,12 +504,26 @@ Sowing logs are also used as the growth-day anchor. When a `growLogs` item has
 `detail.sownAt` and `detail.daysSinceSowing = 0` if OpenClaw omits them. Later
 observation logs are enriched with `sownAt` and `daysSinceSowing` from the first
 sowing log, so OpenClaw can reason about germination and care by day count.
+Germination observation logs with `detail.eventType = "germination"` or
+`detail.phase = "germinated"` are also exposed as historical outcomes in the
+germination context, including any recorded
+`temperatureSumAtGerminationCelsiusDays`, so later estimates can mention prior
+observed results without treating them as a hard rule.
 
 Camera snapshot requests are handled directly by the bridge before asking
 OpenClaw. Messages such as `画像見せて`, `写真送って`, or `カメラ撮って`
 run `capture_usb_camera.py`, save the fresh image to `image_metadata`, build a
 public `/media/...` URL from the current tunnel, and send a LINE image message.
 This returns the current camera frame instead of only the latest stored image.
+The bridge loads a plant-specific camera env when present:
+`~/project-nae/config/camera-capture-basil-001.env` for `basil-001` and
+`~/project-nae/config/camera-capture-strawberry-001.env` for `strawberry-001`.
+This means `バジルの写真見せて` uses the top USB camera, while
+`イチゴの写真見せて` uses the side ATOM camera.
+If the user only says `写真見せて` or `画像送って` without naming a plant, the
+bridge captures both configured plant cameras and sends both images in one LINE
+reply. If one camera fails, the reply still includes the image that succeeded
+and notes the failed camera.
 
 It is intentionally separate from the webhook receiver so LINE webhook handling
 stays fast and OpenClaw latency does not cause duplicate webhook delivery.
@@ -725,7 +858,7 @@ periodically".
 
 - read latest sensor, watering, and image state from SQLite
 - generate a `status_snapshot`, `daily_summary`, or `camera_missing` message
-- for `status_snapshot`, pass sensor/image/watering state plus sowing context and recent `grow_logs` to OpenClaw for a short field-agent style report
+- for `status_snapshot`, pass sensor/image/watering state plus sowing context, germination context with historical outcomes, and recent `grow_logs` to OpenClaw for a short field-agent style report
 - send the message with LINE Messaging API push
 - attach the latest image automatically, preferring `r2_url` and falling back to a local public media URL
 - store idempotent send history in local SQLite `line_report_history`

@@ -16,6 +16,7 @@ import mimetypes
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -26,7 +27,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 
 def utc_now() -> str:
@@ -69,6 +70,8 @@ class Config:
         self.switchbot_api_base = os.getenv("SWITCHBOT_API_BASE", "https://api.switch-bot.com/v1.1").rstrip("/")
         self.switchbot_timeout_sec = int(os.getenv("PROJECT_NAE_SWITCHBOT_TIMEOUT_SEC", "15"))
         self.switchbot_plug_device_id = os.getenv("PROJECT_NAE_SWITCHBOT_PLUG_DEVICE_ID", "").strip()
+        self.view_token = os.getenv("PROJECT_NAE_VIEW_TOKEN", "").strip()
+        self.view_capture_timeout_sec = int(os.getenv("PROJECT_NAE_VIEW_CAPTURE_TIMEOUT_SEC", "60"))
 
     def validate(self) -> None:
         if not self.forward_token:
@@ -87,10 +90,16 @@ class Config:
             raise RuntimeError("PROJECT_NAE_MAX_DAILY_WATERING must be > 0")
         if self.switchbot_timeout_sec <= 0:
             raise RuntimeError("PROJECT_NAE_SWITCHBOT_TIMEOUT_SEC must be > 0")
+        if self.view_capture_timeout_sec <= 0:
+            raise RuntimeError("PROJECT_NAE_VIEW_CAPTURE_TIMEOUT_SEC must be > 0")
 
 
 CONFIG = Config()
 CLASSIFIER_VERSION = "line-router-v1"
+PLANT_TEXT_ALIASES = {
+    "basil-001": ("バジル", "ばじる", "basil"),
+    "strawberry-001": ("イチゴ", "いちご", "苺", "strawberry"),
+}
 SENSOR_STALE_AFTER_SEC = 90 * 60
 IMAGE_STALE_AFTER_SEC = 4 * 60 * 60
 DECISION_TYPES = {"water", "wait", "check", "alert"}
@@ -334,6 +343,25 @@ def is_confirmation_response(text: str) -> tuple[bool, str | None]:
     return False, None
 
 
+def resolve_plant_id_from_text(text: str, default_plant_id: str) -> tuple[str, list[dict[str, Any]]]:
+    normalized = normalize_command_text(text)
+    lowered = normalized.lower()
+    matches: list[dict[str, Any]] = []
+    for plant_id, aliases in PLANT_TEXT_ALIASES.items():
+        matched_aliases = [
+            alias
+            for alias in aliases
+            if (alias.lower() in lowered if alias.isascii() else alias in normalized)
+        ]
+        if matched_aliases:
+            matches.append({"plantId": plant_id, "aliases": matched_aliases})
+
+    matched_plant_ids = {item["plantId"] for item in matches}
+    if len(matched_plant_ids) == 1:
+        return next(iter(matched_plant_ids)), matches
+    return default_plant_id, matches
+
+
 def classify_line_text_message(text: str) -> dict[str, Any]:
     normalized = normalize_command_text(text)
     lowered = normalized.lower()
@@ -388,6 +416,9 @@ def classify_line_text_message(text: str) -> dict[str, Any]:
             "湿度",
             "温湿度",
             "センサー",
+            "土壌水分",
+            "土の水分",
+            "水分",
             "室温",
             "発芽",
             "あと何日",
@@ -640,11 +671,11 @@ def route_line_event(
             response_kind=classification["responseKind"],
             received_at=received_at,
         )
-    plant_id = (
-        confirmation_result.get("plantId")
-        if isinstance(confirmation_result, dict) and confirmation_result.get("plantId")
-        else CONFIG.plant_id
-    )
+    if isinstance(confirmation_result, dict) and confirmation_result.get("plantId"):
+        plant_id = confirmation_result["plantId"]
+        plant_matches: list[dict[str, Any]] = []
+    else:
+        plant_id, plant_matches = resolve_plant_id_from_text(text, CONFIG.plant_id)
     payload = {
         "classifierVersion": classification["classifierVersion"],
         "destination": destination,
@@ -662,6 +693,7 @@ def route_line_event(
         "reasons": classification["reasons"],
         "responseKind": classification["responseKind"],
         "confirmationResult": confirmation_result,
+        "plantMatches": plant_matches,
     }
     cursor.execute(
         """
@@ -1053,6 +1085,468 @@ def get_latest_state(plant_id: str) -> dict[str, Any]:
         "alerts": build_state_alerts(sensor, images),
         "pendingDecision": pending_decision,
     }
+
+
+def build_media_url_from_local_path(local_path: str | None) -> str | None:
+    if not local_path:
+        return None
+    candidate = Path(local_path).expanduser().resolve()
+    media_root = CONFIG.media_root.resolve()
+    try:
+        relative = candidate.relative_to(media_root)
+    except ValueError:
+        return None
+    encoded_relative = "/".join(quote(part) for part in relative.parts)
+    return f"/media/{encoded_relative}"
+
+
+def add_public_image_url(image: dict[str, Any] | None) -> dict[str, Any] | None:
+    if image is None:
+        return None
+    item = dict(image)
+    public_url = str(item.get("r2Url") or "").strip() or build_media_url_from_local_path(item.get("localPath"))
+    if public_url and public_url.startswith("/media/") and item.get("timestamp"):
+        public_url = f"{public_url}?v={quote(str(item['timestamp']), safe='')}"
+    item["publicUrl"] = public_url or None
+    return item
+
+
+def get_view_state(plant_id: str) -> dict[str, Any]:
+    state = get_latest_state(plant_id)
+    images = state.get("images") if isinstance(state.get("images"), dict) else {}
+    view_images = {
+        key: add_public_image_url(value if isinstance(value, dict) else None)
+        for key, value in images.items()
+    }
+    state["images"] = view_images
+    latest = view_images.get("latest")
+    state["view"] = {
+        "latestImageUrl": latest.get("publicUrl") if isinstance(latest, dict) else None,
+    }
+    return state
+
+
+def capture_script_path() -> Path:
+    deployed_path = CONFIG.base_dir / "services" / "capture_usb_camera.py"
+    if deployed_path.is_file():
+        return deployed_path
+    return Path(__file__).with_name("capture_usb_camera.py")
+
+
+def run_view_camera_capture(plant_id: str) -> dict[str, Any]:
+    script_path = capture_script_path()
+    env = os.environ.copy()
+    env["PROJECT_NAE_PLANT_ID"] = plant_id
+    completed = subprocess.run(
+        [sys.executable, str(script_path), "--plant-id", plant_id],
+        cwd=str(CONFIG.base_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=CONFIG.view_capture_timeout_sec,
+        check=False,
+    )
+    stdout = completed.stdout.strip()
+    stderr = completed.stderr.strip()
+    if completed.returncode != 0:
+        raise RuntimeError(stderr or stdout or f"camera capture failed with exit code {completed.returncode}")
+    if not stdout:
+        raise RuntimeError("camera capture returned no output")
+    try:
+        payload = json.loads(stdout.splitlines()[-1])
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"camera capture returned invalid JSON: {stdout[-500:]}") from error
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        raise RuntimeError(str(payload.get("error") if isinstance(payload, dict) else payload))
+    return payload
+
+
+VIEW_PAGE_HTML = r"""<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Project Nae</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f6f1;
+      --ink: #17211a;
+      --muted: #667064;
+      --line: #d8dfd2;
+      --panel: #ffffff;
+      --green: #2f7d4f;
+      --blue: #246b8f;
+      --warn: #9b5c18;
+      --bad: #9a2f2f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      letter-spacing: 0;
+    }
+    main {
+      min-height: 100dvh;
+      display: grid;
+      grid-template-rows: auto minmax(260px, 58dvh) auto;
+    }
+    header {
+      padding: max(16px, env(safe-area-inset-top)) 16px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 24px;
+      line-height: 1.1;
+    }
+    .sub {
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    button {
+      min-height: 40px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 700;
+      padding: 0 12px;
+    }
+    button.primary {
+      border-color: var(--green);
+      background: var(--green);
+      color: white;
+    }
+    button:disabled {
+      opacity: .55;
+    }
+    .imageStage {
+      position: relative;
+      background: #111;
+      overflow: hidden;
+      display: grid;
+      place-items: center;
+      min-height: 260px;
+    }
+    .imageStage img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+    .placeholder {
+      color: #dbe5d6;
+      text-align: center;
+      padding: 24px;
+      font-size: 15px;
+    }
+    .badge {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, .9);
+      color: var(--ink);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .content {
+      padding: 14px 16px max(24px, env(safe-area-inset-bottom));
+      display: grid;
+      gap: 12px;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .metric, .status {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .label {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.2;
+    }
+    .value {
+      margin-top: 6px;
+      font-size: 22px;
+      font-weight: 800;
+      line-height: 1.1;
+      overflow-wrap: anywhere;
+    }
+    .status {
+      display: grid;
+      gap: 8px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      border-top: 1px solid var(--line);
+      padding-top: 8px;
+    }
+    .row:first-child {
+      border-top: 0;
+      padding-top: 0;
+    }
+    .row strong {
+      color: var(--ink);
+      text-align: right;
+      overflow-wrap: anywhere;
+    }
+    .alert {
+      border-color: #edc06a;
+      background: #fff9eb;
+      color: var(--warn);
+    }
+    .alert.bad {
+      border-color: #e3a0a0;
+      background: #fff0f0;
+      color: var(--bad);
+    }
+    @media (min-width: 760px) {
+      main {
+        grid-template-rows: auto minmax(420px, 64dvh) auto;
+      }
+      header, .content {
+        max-width: 980px;
+        width: 100%;
+        margin: 0 auto;
+      }
+      .metrics {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
+      .imageStage {
+        margin: 0 auto;
+        width: min(980px, calc(100% - 32px));
+        border-radius: 8px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Project Nae</h1>
+        <div class="sub" id="subtitle">読み込み中</div>
+      </div>
+      <div class="actions">
+        <button type="button" id="refreshBtn">更新</button>
+        <button type="button" class="primary" id="captureBtn">撮影</button>
+      </div>
+    </header>
+
+    <section class="imageStage" aria-label="latest plant image">
+      <img id="plantImage" alt="最新の野菜画像">
+      <div class="placeholder" id="placeholder">画像を読み込み中</div>
+      <div class="badge" id="imageBadge">--</div>
+    </section>
+
+    <section class="content">
+      <div class="metrics">
+        <div class="metric">
+          <div class="label">土壌水分</div>
+          <div class="value" id="soil">--</div>
+        </div>
+        <div class="metric">
+          <div class="label">温度</div>
+          <div class="value" id="temp">--</div>
+        </div>
+        <div class="metric">
+          <div class="label">湿度</div>
+          <div class="value" id="humidity">--</div>
+        </div>
+        <div class="metric">
+          <div class="label">明るさ</div>
+          <div class="value" id="light">--</div>
+        </div>
+      </div>
+
+      <div class="status" id="alerts"></div>
+
+      <div class="status">
+        <div class="row"><span>最新画像</span><strong id="imageTime">--</strong></div>
+        <div class="row"><span>最新センサー</span><strong id="sensorTime">--</strong></div>
+        <div class="row"><span>水やり 24h</span><strong id="watering">--</strong></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const queryToken = params.get("token") || "";
+    const storedToken = localStorage.getItem("projectNaeViewToken") || "";
+    const token = queryToken || storedToken;
+    if (queryToken) localStorage.setItem("projectNaeViewToken", queryToken);
+    const plantId = params.get("plantId") || params.get("plant_id") || "";
+    const els = {
+      subtitle: document.getElementById("subtitle"),
+      refreshBtn: document.getElementById("refreshBtn"),
+      captureBtn: document.getElementById("captureBtn"),
+      plantImage: document.getElementById("plantImage"),
+      placeholder: document.getElementById("placeholder"),
+      imageBadge: document.getElementById("imageBadge"),
+      soil: document.getElementById("soil"),
+      temp: document.getElementById("temp"),
+      humidity: document.getElementById("humidity"),
+      light: document.getElementById("light"),
+      alerts: document.getElementById("alerts"),
+      imageTime: document.getElementById("imageTime"),
+      sensorTime: document.getElementById("sensorTime"),
+      watering: document.getElementById("watering"),
+    };
+
+    function authHeaders() {
+      return token ? { "Authorization": `Bearer ${token}` } : {};
+    }
+
+    function withAuthQuery(path, extra = {}) {
+      const query = new URLSearchParams();
+      if (token) query.set("token", token);
+      Object.entries(extra).forEach(([key, value]) => {
+        if (value) query.set(key, value);
+      });
+      const text = query.toString();
+      return text ? `${path}?${text}` : path;
+    }
+
+    function fmtNumber(value, unit) {
+      if (value === null || value === undefined || value === "") return "--";
+      const number = Number(value);
+      if (!Number.isFinite(number)) return "--";
+      return `${Math.round(number * 10) / 10}${unit}`;
+    }
+
+    function fmtTime(value) {
+      if (!value) return "--";
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return value;
+      return new Intl.DateTimeFormat("ja-JP", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).format(date);
+    }
+
+    function setBusy(isBusy) {
+      els.refreshBtn.disabled = isBusy;
+      els.captureBtn.disabled = isBusy || !token;
+    }
+
+    function renderAlert(message, bad = false) {
+      els.alerts.className = `status alert${bad ? " bad" : ""}`;
+      els.alerts.textContent = message;
+    }
+
+    function renderState(state) {
+      const sensor = state.sensor || {};
+      const images = state.images || {};
+      const latest = images.latest || {};
+      const imageUrl = state.view && state.view.latestImageUrl;
+      els.subtitle.textContent = state.plantId || "default";
+      els.soil.textContent = fmtNumber(sensor.soilMoisture, "%");
+      els.temp.textContent = fmtNumber(sensor.temperature, "℃");
+      els.humidity.textContent = fmtNumber(sensor.humidity, "%");
+      els.light.textContent = fmtNumber(sensor.light, "lx");
+      els.imageTime.textContent = fmtTime(latest.timestamp);
+      els.sensorTime.textContent = fmtTime(sensor.observedAt);
+      const watering = state.watering || {};
+      els.watering.textContent = `${watering.count24h || 0}回 / ${watering.totalDurationSec24h || 0}秒`;
+      els.imageBadge.textContent = latest.angle ? `${latest.angle} / ${fmtTime(latest.timestamp)}` : "--";
+
+      if (imageUrl) {
+        els.plantImage.src = imageUrl;
+        els.plantImage.style.display = "block";
+        els.placeholder.style.display = "none";
+      } else {
+        els.plantImage.removeAttribute("src");
+        els.plantImage.style.display = "none";
+        els.placeholder.style.display = "block";
+        els.placeholder.textContent = "画像がありません";
+      }
+
+      const alerts = Array.isArray(state.alerts) ? state.alerts.filter(item => item.type !== "none") : [];
+      if (!alerts.length) {
+        els.alerts.className = "status";
+        els.alerts.textContent = "状態: OK";
+      } else {
+        const highest = alerts.some(item => item.severity === "warn" || item.severity === "error");
+        renderAlert(alerts.map(item => item.message || item.type).join(" / "), highest);
+      }
+    }
+
+    async function refresh() {
+      setBusy(true);
+      try {
+        if (!token) {
+          throw new Error("LINEで「閲覧URL送って」と送って、トークン付きリンクから開いてください");
+        }
+        const response = await fetch(withAuthQuery("/api/view/state", { plantId }), { headers: authHeaders() });
+        const payload = await response.json();
+        if (!response.ok || !payload.ok) throw new Error(payload.error || "state_error");
+        renderState(payload.state);
+      } catch (error) {
+        renderAlert(`取得失敗: ${error.message}`, true);
+        els.subtitle.textContent = "接続エラー";
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function capture() {
+      if (!token) {
+        renderAlert("PROJECT_NAE_VIEW_TOKEN が必要です", true);
+        return;
+      }
+      setBusy(true);
+      try {
+        const response = await fetch(withAuthQuery("/api/view/capture"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ plantId }),
+        });
+        const payload = await response.json();
+        if (!response.ok || !payload.ok) throw new Error(payload.error || "capture_error");
+        renderState(payload.state);
+      } catch (error) {
+        renderAlert(`撮影失敗: ${error.message}`, true);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    els.refreshBtn.addEventListener("click", refresh);
+    els.captureBtn.addEventListener("click", capture);
+    refresh();
+    setInterval(refresh, 60000);
+  </script>
+</body>
+</html>
+"""
 
 
 def count_recent_watering_failures(connection: sqlite3.Connection, plant_id: str, limit: int = 3) -> int:
@@ -2307,6 +2801,15 @@ class LineWebhookHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def respond_html(self, status: HTTPStatus, html: str) -> None:
+        body = html.encode("utf-8")
+        self.send_response(status.value)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def respond_file(self, path: Path) -> None:
         content = path.read_bytes()
         self.send_response(HTTPStatus.OK.value)
@@ -2332,8 +2835,35 @@ class LineWebhookHandler(BaseHTTPRequestHandler):
             return None
         return candidate
 
+    def request_view_token(self, params: dict[str, list[str]]) -> str:
+        authorization = self.headers.get("Authorization", "")
+        if authorization.lower().startswith("bearer "):
+            return authorization[7:].strip()
+        return str(params.get("token", [""])[0] or "").strip()
+
+    def require_view_auth(self, params: dict[str, list[str]]) -> bool:
+        if not CONFIG.view_token:
+            self.respond(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "view_token_not_configured"})
+            return False
+        token = self.request_view_token(params)
+        if not token or not constant_time_equal(token, CONFIG.view_token):
+            self.respond(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+            return False
+        return True
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+
+        if parsed.path in {"/view", "/view/"}:
+            self.respond_html(HTTPStatus.OK, VIEW_PAGE_HTML)
+            return
+
+        if parsed.path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT.value)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         media_path = self.resolve_media_path(parsed.path)
         if media_path is not None:
@@ -2355,8 +2885,14 @@ class LineWebhookHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/api/view/state":
+            if not self.require_view_auth(params):
+                return
+            plant_id = str(params.get("plantId", params.get("plant_id", [CONFIG.plant_id]))[0] or CONFIG.plant_id).strip()
+            self.respond(HTTPStatus.OK, {"ok": True, "state": get_view_state(plant_id)})
+            return
+
         if parsed.path == "/api/agent/commands/pending":
-            params = parse_qs(parsed.query)
             try:
                 limit = int(params.get("limit", ["20"])[0])
             except ValueError:
@@ -2373,7 +2909,6 @@ class LineWebhookHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/agent/state/latest":
-            params = parse_qs(parsed.query)
             plant_id = str(params.get("plantId", params.get("plant_id", ["default"]))[0] or "default").strip()
             self.respond(HTTPStatus.OK, {"ok": True, "state": get_latest_state(plant_id)})
             return
@@ -2383,6 +2918,36 @@ class LineWebhookHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+
+        if parsed.path == "/api/view/capture":
+            if not self.require_view_auth(params):
+                return
+            content_length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(content_length) if content_length else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+            except json.JSONDecodeError:
+                self.respond(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+                return
+            if not isinstance(payload, dict):
+                self.respond(HTTPStatus.BAD_REQUEST, {"error": "payload_must_be_object"})
+                return
+            plant_id = str(payload.get("plantId") or payload.get("plant_id") or CONFIG.plant_id).strip()
+            if not plant_id:
+                self.respond(HTTPStatus.BAD_REQUEST, {"error": "missing_plant_id"})
+                return
+            try:
+                captured = run_view_camera_capture(plant_id)
+                state = get_view_state(plant_id)
+            except subprocess.TimeoutExpired:
+                self.respond(HTTPStatus.GATEWAY_TIMEOUT, {"error": "camera_capture_timeout"})
+                return
+            except Exception as error:
+                self.respond(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "camera_capture_failed", "detail": str(error)})
+                return
+            self.respond(HTTPStatus.OK, {"ok": True, "captured": captured, "state": state})
+            return
 
         if parsed.path == "/api/agent/commands/status":
             content_length = int(self.headers.get("Content-Length", "0"))

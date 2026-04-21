@@ -42,10 +42,50 @@ DISALLOWED_ACTION_TYPES = {
     "change_settings",
 }
 SOWING_EVENT_TYPES = {"sowing", "seed_sowing", "播種", "種まき"}
+GERMINATION_EVENT_TYPES = {"germination", "sprouting", "発芽"}
+GERMINATION_PHASES = {"germinated", "sprouted", "発芽済み"}
 GERMINATION_TARGET_TEMP_SUM_C = 100.0
 GERMINATION_TARGET_TEMP_SUM_LOWER_C = 80.0
 GERMINATION_TARGET_TEMP_SUM_UPPER_C = 120.0
 GERMINATION_RECENT_DAYS = 3
+GERMINATION_OUTCOME_LIMIT = 5
+KNOWN_PLANTS = {
+    "basil-001": {
+        "label": "バジル",
+        "soilSensor": False,
+        "soilSensorNote": "土壌水分センサーは未設置",
+    },
+    "strawberry-001": {
+        "label": "イチゴ",
+        "soilSensor": True,
+        "soilSensorNote": "土壌水分センサーあり",
+        "soilCalibrationStatus": "tentative",
+    },
+}
+CAMERA_ENV_KEYS = {
+    "PROJECT_NAE_PLANT_ID",
+    "PROJECT_NAE_CAMERA_DEVICE",
+    "PROJECT_NAE_CAMERA_INPUT_FORMAT",
+    "PROJECT_NAE_CAPTURE_WIDTH",
+    "PROJECT_NAE_CAPTURE_HEIGHT",
+    "PROJECT_NAE_IMAGE_CROP_X",
+    "PROJECT_NAE_IMAGE_CROP_Y",
+    "PROJECT_NAE_IMAGE_CROP_WIDTH",
+    "PROJECT_NAE_IMAGE_CROP_HEIGHT",
+    "PROJECT_NAE_RESIZED_WIDTH",
+    "PROJECT_NAE_IMAGE_PROCESSOR",
+    "PROJECT_NAE_OPENCV_CLAHE_CLIP_LIMIT",
+    "PROJECT_NAE_OPENCV_SHARPEN_AMOUNT",
+    "PROJECT_NAE_OPENCV_JPEG_QUALITY",
+    "PROJECT_NAE_ANALYSIS_VERSION",
+    "PROJECT_NAE_CAMERA_ANGLE",
+    "PROJECT_NAE_CAMERA_NAME",
+    "PROJECT_NAE_RTSP_TRANSPORT",
+    "PROJECT_NAE_FFMPEG_BIN",
+    "PROJECT_NAE_IMAGE_UPLOAD_URL",
+    "PROJECT_NAE_IMAGE_UPLOAD_TOKEN",
+    "PROJECT_NAE_IMAGE_UPLOAD_TIMEOUT_SEC",
+}
 
 
 class BridgeConfig:
@@ -57,6 +97,9 @@ class BridgeConfig:
         self.sensor_capture_timeout_sec = int(os.getenv("PROJECT_NAE_SWITCHBOT_TIMEOUT_SEC", "15")) + 10
         self.max_per_run = int(os.getenv("PROJECT_NAE_LINE_COMMAND_MAX_PER_RUN", "3"))
         self.max_reply_chars = int(os.getenv("PROJECT_NAE_LINE_COMMAND_MAX_REPLY_CHARS", str(DEFAULT_MAX_REPLY_CHARS)))
+        self.intent_confidence_threshold = float(
+            os.getenv("PROJECT_NAE_OPENCLAW_INTENT_CONFIDENCE_THRESHOLD", "0.65")
+        )
         self.dry_run = os.getenv("PROJECT_NAE_LINE_COMMAND_DRY_RUN", "0").strip() == "1"
 
     def validate(self) -> None:
@@ -70,6 +113,8 @@ class BridgeConfig:
             raise RuntimeError("PROJECT_NAE_LINE_COMMAND_MAX_PER_RUN must be > 0")
         if self.max_reply_chars <= 0:
             raise RuntimeError("PROJECT_NAE_LINE_COMMAND_MAX_REPLY_CHARS must be > 0")
+        if not 0 <= self.intent_confidence_threshold <= 1:
+            raise RuntimeError("PROJECT_NAE_OPENCLAW_INTENT_CONFIDENCE_THRESHOLD must be between 0 and 1")
 
 
 CONFIG = BridgeConfig()
@@ -186,6 +231,13 @@ def local_date(value: datetime | str | None) -> str | None:
     return parsed.astimezone().date().isoformat()
 
 
+def local_time_label(value: datetime | str | None) -> str | None:
+    parsed = parse_timestamp(value if isinstance(value, str) else None) if not isinstance(value, datetime) else value
+    if parsed is None:
+        return None
+    return parsed.astimezone().strftime("%H:%M")
+
+
 def is_sowing_detail(detail: Any) -> bool:
     if not isinstance(detail, dict):
         return False
@@ -194,6 +246,68 @@ def is_sowing_detail(detail: Any) -> bool:
     if event_type in SOWING_EVENT_TYPES:
         return True
     return phase in {"sown", "seeded", "播種済み", "種まき済み"}
+
+
+def is_germination_detail(detail: Any) -> bool:
+    if not isinstance(detail, dict):
+        return False
+    event_type = str(detail.get("eventType") or detail.get("event_type") or "").strip().lower()
+    phase = str(detail.get("phase") or "").strip().lower()
+    return event_type in GERMINATION_EVENT_TYPES or phase in GERMINATION_PHASES
+
+
+def optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_germination_outcomes(
+    connection: sqlite3.Connection,
+    crop: str,
+    limit: int = GERMINATION_OUTCOME_LIMIT,
+) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        """
+        SELECT plant_id, timestamp, summary, detail_json
+        FROM grow_logs
+        WHERE log_kind = 'observation'
+        ORDER BY timestamp DESC
+        LIMIT 200
+        """
+    ).fetchall()
+
+    outcomes: list[dict[str, Any]] = []
+    for row in rows:
+        detail = load_json_field(row["detail_json"]) or {}
+        if not is_germination_detail(detail):
+            continue
+        detail_crop = str(detail.get("crop") or "").strip().lower()
+        if crop and detail_crop and detail_crop != crop.lower():
+            continue
+        temperature_sum = optional_float(
+            detail.get("temperatureSumAtGerminationCelsiusDays")
+            or detail.get("observedCelsiusDaysAtGermination")
+            or detail.get("observedCelsiusDays")
+        )
+        outcomes.append(
+            {
+                "plantId": row["plant_id"],
+                "recordedAt": row["timestamp"],
+                "observedLocalDate": detail.get("germinatedOnLocalDate") or detail.get("observedLocalDate"),
+                "daysSinceSowing": detail.get("daysSinceSowing"),
+                "temperatureSumAtGerminationCelsiusDays": (
+                    round(temperature_sum, 1) if temperature_sum is not None else None
+                ),
+                "summary": row["summary"],
+            }
+        )
+        if len(outcomes) >= limit:
+            break
+    return outcomes
 
 
 def load_sowing_context(connection: sqlite3.Connection, plant_id: str) -> dict[str, Any] | None:
@@ -234,6 +348,7 @@ def fetch_germination_context(
     sown_at = parse_timestamp(str(sowing_context.get("sownAt") or ""))
     if sown_at is None:
         return None
+    historical_outcomes = fetch_germination_outcomes(connection, "basil")
 
     rows = connection.execute(
         """
@@ -268,6 +383,7 @@ def fetch_germination_context(
                 GERMINATION_TARGET_TEMP_SUM_LOWER_C,
                 GERMINATION_TARGET_TEMP_SUM_UPPER_C,
             ],
+            "historicalOutcomes": historical_outcomes,
             "status": "insufficient_temperature_data",
             "note": "播種後の温度データがまだないため発芽予測は保留。",
         }
@@ -335,6 +451,7 @@ def fetch_germination_context(
         "estimatedDaysRemainingRange": [lower_days, upper_days],
         "status": status,
         "daily": daily,
+        "historicalOutcomes": historical_outcomes,
         "note": "SwitchBotの室温の日平均を単純合算した仮説。発芽は本来、培地温の影響を強く受ける。",
     }
 
@@ -434,6 +551,7 @@ def build_openclaw_prompt(command: dict[str, Any], context: dict[str, Any]) -> s
             "- context.germination があれば、発芽予測はその値を使ってください。これは室温ベースの仮説なので断定せず、「積算温度ベースではあとN日くらい」と表現してください。",
             "- 「積算温度」と言うときは context.germination.observedCelsiusDays を使ってください。",
             "- context.germination.estimatedDaysRemainingRange があれば、必要に応じて「あとN〜M日くらい」のように短く伝えてください。0日は「そろそろ見えてもよい頃」と表現してください。",
+            "- context.germination.historicalOutcomes があれば、同じ作物の過去実測として扱ってください。予測値を断定的に置き換えず、必要なら「前回は約X℃日で発芽」のように補足してください。",
             "- soilMoisture や light が null の場合は、まだ取得できていない項目として明記してください。",
             "- 分からないことは推測で断定しないでください。",
             "- 今日/昨日/明日などの相対日付は command.localCreatedAt と localDate のJST基準で解釈してください。UTC日付を今日として扱わないでください。",
@@ -506,8 +624,63 @@ def contains_any(text: str, keywords: set[str]) -> bool:
 def is_camera_snapshot_request(command: dict[str, Any]) -> bool:
     text = str(command.get("normalized_text") or command.get("command_text") or "").lower()
     image_words = {"画像", "写真", "カメラ", "photo", "image", "picture"}
-    request_words = {"見せて", "見して", "みせて", "みして", "送って", "おくって", "撮って", "撮影", "今", "いま", "現在"}
+    request_words = {
+        "見せて",
+        "見して",
+        "みせて",
+        "みして",
+        "送って",
+        "おくって",
+        "撮って",
+        "とって",
+        "撮影",
+        "撮る",
+        "とる",
+        "今",
+        "いま",
+        "現在",
+    }
     return contains_any(text, image_words) and contains_any(text, request_words)
+
+
+def is_mobile_view_url_request(command: dict[str, Any]) -> bool:
+    text = str(command.get("normalized_text") or command.get("command_text") or "").lower()
+    view_words = {"閲覧", "画面", "ページ", "リンク", "url", "URL", "スマホ", "web", "Web", "ブラウザ"}
+    request_words = {"送って", "おくって", "教えて", "ちょうだい", "見たい", "見れる", "見られる", "開く", "ひらく"}
+    return contains_any(text, view_words) and contains_any(text, request_words)
+
+
+def should_classify_intent_with_openclaw(command: dict[str, Any]) -> bool:
+    command_type = str(command.get("command_type") or "")
+    if command_type in {"confirmation_response", "completion_report", "memo", "action_request"}:
+        return False
+
+    text = str(command.get("normalized_text") or command.get("command_text") or "").lower()
+    visual_cues = {
+        "画像",
+        "写真",
+        "カメラ",
+        "映像",
+        "見せ",
+        "みせ",
+        "見たい",
+        "みたい",
+        "送っ",
+        "おくっ",
+        "撮",
+        "とって",
+        "とる",
+        "様子",
+        "ようす",
+        "今の",
+        "いまの",
+        "現在の",
+        "photo",
+        "image",
+        "picture",
+        "camera",
+    }
+    return contains_any(text, visual_cues)
 
 
 def discover_public_base_url() -> str | None:
@@ -545,12 +718,82 @@ def build_public_media_url(local_path: str | None) -> str | None:
     return f"{base_url}/media/{encoded_relative}"
 
 
+def parse_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def camera_env_path_for_plant(plant_id: str) -> Path | None:
+    safe_name = re.sub(r"[^A-Za-z0-9]", "_", plant_id).upper()
+    configured = os.getenv(f"PROJECT_NAE_CAMERA_CAPTURE_ENV_{safe_name}", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+
+    candidate = nae.CONFIG.base_dir / "config" / f"camera-capture-{plant_id}.env"
+    if candidate.is_file():
+        return candidate
+
+    fallback = nae.CONFIG.base_dir / "config" / "camera-capture.env"
+    if fallback.is_file():
+        return fallback
+
+    return None
+
+
+def build_mobile_view_url(command: dict[str, Any]) -> str:
+    base_url = discover_public_base_url()
+    if not base_url:
+        raise RuntimeError("PROJECT_NAE_PUBLIC_BASE_URL or cloudflared quick tunnel URL is required")
+    if not nae.CONFIG.view_token:
+        raise RuntimeError("PROJECT_NAE_VIEW_TOKEN is required")
+    query = urllib.parse.urlencode(
+        {
+            "token": nae.CONFIG.view_token,
+            "plantId": command["plant_id"],
+        }
+    )
+    return f"{base_url}/view?{query}"
+
+
+def build_mobile_view_reply(command: dict[str, Any], view_url: str) -> str:
+    label = KNOWN_PLANTS.get(command["plant_id"], {}).get("label") or command["plant_id"]
+    return "\n".join(
+        [
+            f"{label}の閲覧ページです。",
+            view_url,
+            "",
+            "開くと最新画像、温湿度、土壌水分、撮影ボタンを確認できます。",
+        ]
+    )
+
+
 def capture_usb_camera(command: dict[str, Any]) -> dict[str, Any]:
     env = os.environ.copy()
-    env["PROJECT_NAE_PLANT_ID"] = command["plant_id"]
+    plant_id = command["plant_id"]
+    camera_env_path = camera_env_path_for_plant(plant_id)
+    if camera_env_path is not None:
+        for key in CAMERA_ENV_KEYS:
+            env.pop(key, None)
+        env.update(parse_env_file(camera_env_path))
+    env["PROJECT_NAE_PLANT_ID"] = plant_id
     script_path = nae.CONFIG.base_dir / "services" / "capture_usb_camera.py"
     completed = subprocess.run(
-        [sys.executable, str(script_path), "--plant-id", command["plant_id"]],
+        [sys.executable, str(script_path), "--plant-id", plant_id],
         cwd=str(nae.CONFIG.base_dir),
         env=env,
         capture_output=True,
@@ -619,6 +862,140 @@ def format_sensor_summary(sensor: dict[str, Any] | None) -> str:
     return f"最新センサー: {' / '.join(values)}。観測時刻: {observed_at}。{stale_note}"
 
 
+def command_has_explicit_plant_match(command: dict[str, Any]) -> bool:
+    payload = command.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    matches = payload.get("plantMatches")
+    return isinstance(matches, list) and len(matches) > 0
+
+
+def explicit_plant_matches(command: dict[str, Any]) -> list[str]:
+    payload = command.get("payload")
+    if not isinstance(payload, dict):
+        return []
+    matches = payload.get("plantMatches")
+    if not isinstance(matches, list):
+        return []
+
+    plant_ids: list[str] = []
+    for item in matches:
+        if not isinstance(item, dict):
+            continue
+        plant_id = str(item.get("plantId") or "").strip()
+        if plant_id and plant_id not in plant_ids:
+            plant_ids.append(plant_id)
+    return plant_ids
+
+
+def target_plants_for_status(command: dict[str, Any]) -> list[str]:
+    explicit_matches = explicit_plant_matches(command)
+    if explicit_matches:
+        return explicit_matches
+    default_plant_id = str(command.get("plant_id") or "").strip()
+    plant_ids = ["basil-001", "strawberry-001"]
+    if default_plant_id and default_plant_id not in plant_ids:
+        plant_ids.insert(0, default_plant_id)
+    return plant_ids
+
+
+def latest_observation_summary(context: dict[str, Any]) -> str | None:
+    for item in context.get("recentGrowLogs") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("log_kind") not in {None, "observation", "watering"}:
+            continue
+        summary = str(item.get("summary") or "").strip()
+        if summary:
+            return summary
+    return None
+
+
+def clean_observation_for_status(label: str, observation: str) -> str:
+    cleaned = observation.strip()
+    for prefix in (f"{label}の", f"{label}は", f"{label}:"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    return cleaned.rstrip("。.")
+
+
+def sentence(text: str) -> str:
+    cleaned = text.strip().rstrip("。.")
+    return f"{cleaned}。"
+
+
+def soil_moisture_label(value: float) -> str:
+    if value < 10:
+        return "かなり乾き寄り"
+    if value < 25:
+        return "乾き寄り"
+    if value <= 60:
+        return "ほどよい範囲"
+    if value <= 80:
+        return "湿り気多め"
+    return "かなり湿り気多め"
+
+
+def format_soil_moisture_for_status(plant_id: str, sensor: dict[str, Any] | None) -> str:
+    profile = KNOWN_PLANTS.get(plant_id, {})
+    if not profile.get("soilSensor", True):
+        return str(profile.get("soilSensorNote") or "土壌水分センサーなし")
+
+    if not isinstance(sensor, dict) or sensor.get("soilMoisture") is None:
+        return "土壌水分は未取得"
+
+    value = float(sensor["soilMoisture"])
+    label = soil_moisture_label(value)
+    observed_time = local_time_label(str(sensor.get("observedAt") or sensor.get("timestamp") or ""))
+    time_note = f" {observed_time}時点" if observed_time else ""
+    stale_note = " 古い可能性あり" if sensor.get("isStale") else ""
+    if profile.get("soilCalibrationStatus") == "tentative":
+        return f"土壌水分: {value:g}%（{label}・調整中の表示値）{time_note}{stale_note}"
+
+    return f"土壌水分: {value:g}%（{label}）{time_note}{stale_note}"
+
+
+def build_single_status_line(plant_id: str) -> str:
+    profile = KNOWN_PLANTS.get(plant_id, {})
+    label = str(profile.get("label") or plant_id)
+    context = load_recent_context(plant_id)
+    latest_state = context.get("latestState") if isinstance(context.get("latestState"), dict) else {}
+    sensor = latest_state.get("sensor") if isinstance(latest_state, dict) else None
+    observation = latest_observation_summary(context)
+    soil = format_soil_moisture_for_status(plant_id, sensor if isinstance(sensor, dict) else None)
+
+    if profile.get("soilSensor"):
+        parts = [f"{label}: {sentence(soil)}"]
+        if observation:
+            cleaned_observation = clean_observation_for_status(label, observation)
+            parts.append(f"直近メモ: {sentence(cleaned_observation)}")
+        return "".join(parts)
+
+    if observation:
+        cleaned_observation = clean_observation_for_status(label, observation)
+        parts = [f"{label}: {sentence(cleaned_observation)}"]
+        if "土壌水分センサー" not in cleaned_observation:
+            parts.append(sentence(soil))
+        return "".join(parts)
+    return f"{label}: 直近の観察メモがまだ少ないです。{sentence(soil)}"
+
+
+def deterministic_status_result(command: dict[str, Any]) -> dict[str, Any]:
+    plant_ids = target_plants_for_status(command)
+    lines = [build_single_status_line(plant_id) for plant_id in plant_ids]
+    if len(lines) > 1:
+        reply_text = "\n".join(lines)
+    else:
+        reply_text = lines[0]
+    return {
+        "replyText": trim_reply(reply_text, CONFIG.max_reply_chars),
+        "growLogs": [],
+        "actions": [],
+        "structured": True,
+    }
+
+
 def request_watering_confirmation(command: dict[str, Any], action: dict[str, Any]) -> dict[str, Any]:
     assessment = action.get("assessment")
     if not isinstance(assessment, dict):
@@ -674,6 +1051,19 @@ def build_line_image_messages(reply_text: str, image_url: str) -> list[dict[str,
     ]
 
 
+def build_line_multi_image_messages(reply_text: str, image_urls: list[str]) -> list[dict[str, str]]:
+    messages: list[dict[str, str]] = [{"type": "text", "text": reply_text}]
+    for image_url in image_urls[:4]:
+        messages.append(
+            {
+                "type": "image",
+                "originalContentUrl": image_url,
+                "previewImageUrl": image_url,
+            }
+        )
+    return messages
+
+
 def send_line_messages(command: dict[str, Any], messages: list[dict[str, str]]) -> dict[str, Any]:
     recipient_id = resolve_reply_recipient(command)
     if CONFIG.dry_run:
@@ -705,21 +1095,267 @@ def send_line_messages(command: dict[str, Any], messages: list[dict[str, str]]) 
         return {"status": response.status, "body": body}
 
 
+def label_for_plant(plant_id: str) -> str:
+    return str(KNOWN_PLANTS.get(plant_id, {}).get("label") or plant_id)
+
+
+def target_plants_for_snapshot(command: dict[str, Any]) -> list[str]:
+    explicit_matches = explicit_plant_matches(command)
+    if explicit_matches:
+        return explicit_matches
+    return ["basil-001", "strawberry-001"]
+
+
+def with_command_plant(command: dict[str, Any], plant_id: str) -> dict[str, Any]:
+    scoped = dict(command)
+    scoped["plant_id"] = plant_id
+    return scoped
+
+
+def build_intent_classification_prompt(command: dict[str, Any]) -> str:
+    payload = {
+        "command": {
+            "text": command["command_text"],
+            "normalizedText": command.get("normalized_text"),
+            "commandTypeFromRuleRouter": command.get("command_type"),
+            "defaultPlantId": command.get("plant_id"),
+            "localCreatedAt": local_iso(command.get("created_at")),
+            "plantMatchesFromRouter": explicit_plant_matches(command),
+        },
+        "knownPlants": [
+            {"plantId": plant_id, "label": profile.get("label")}
+            for plant_id, profile in KNOWN_PLANTS.items()
+        ],
+    }
+    return "\n".join(
+        [
+            "あなたはProject NaeのLINEコマンド意図分類器です。",
+            "ユーザー文が写真・画像・カメラ取得を求めているかを判定してください。",
+            "",
+            "制約:",
+            "- 出力はJSONオブジェクトだけ。Markdown、前置き、コードフェンスは禁止です。",
+            "- 実行や返信文の生成はしないでください。分類だけしてください。",
+            "- intent は camera_snapshot / status_query / mobile_view_url / memo / unknown のいずれか。",
+            "- ユーザーが写真、画像、カメラ、映像、見せて、送って、撮って、今の様子を写真で、などを求めていれば camera_snapshot。",
+            "- ユーザーが状態説明だけを求め、写真や画像の取得を求めていない場合は status_query。",
+            "- plants は plantId の配列。バジルだけなら basil-001、イチゴだけなら strawberry-001、指定なし・両方・全体なら両方を入れてください。",
+            "- confidence は0〜1。曖昧なら低めにしてください。",
+            "- 日本語の表記ゆれ、ひらがな、口語を考慮してください。",
+            "",
+            "例:",
+            json.dumps(
+                [
+                    {
+                        "text": "今の写真ほしい",
+                        "result": {
+                            "intent": "camera_snapshot",
+                            "plants": ["basil-001", "strawberry-001"],
+                            "confidence": 0.93,
+                        },
+                    },
+                    {
+                        "text": "イチゴだけ見たい",
+                        "result": {
+                            "intent": "camera_snapshot",
+                            "plants": ["strawberry-001"],
+                            "confidence": 0.9,
+                        },
+                    },
+                    {
+                        "text": "今どう？",
+                        "result": {
+                            "intent": "status_query",
+                            "plants": ["basil-001", "strawberry-001"],
+                            "confidence": 0.86,
+                        },
+                    },
+                ],
+                ensure_ascii=False,
+                indent=2,
+            ),
+            "",
+            "出力形式:",
+            json.dumps(
+                {
+                    "intent": "camera_snapshot",
+                    "plants": ["basil-001", "strawberry-001"],
+                    "confidence": 0.9,
+                    "reason": "短い理由",
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            "",
+            "入力:",
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        ]
+    )
+
+
+def normalize_classified_plant_ids(raw_plants: Any) -> list[str]:
+    if raw_plants is None:
+        return []
+
+    values = raw_plants if isinstance(raw_plants, list) else [raw_plants]
+    plant_ids: list[str] = []
+    for raw in values:
+        text = str(raw or "").strip().lower()
+        if not text:
+            continue
+        if text in {"both", "all", "全部", "全体", "両方", "all_plants"}:
+            return ["basil-001", "strawberry-001"]
+        if text in {"basil", "バジル", "basil-001"}:
+            plant_id = "basil-001"
+        elif text in {"strawberry", "ichigo", "イチゴ", "いちご", "苺", "strawberry-001"}:
+            plant_id = "strawberry-001"
+        else:
+            plant_id = text
+        if plant_id in KNOWN_PLANTS and plant_id not in plant_ids:
+            plant_ids.append(plant_id)
+    return plant_ids
+
+
+def command_with_classified_plant_matches(
+    command: dict[str, Any],
+    plant_ids: list[str],
+    classification: dict[str, Any],
+) -> dict[str, Any]:
+    if not plant_ids:
+        return command
+    scoped = dict(command)
+    payload = dict(command.get("payload") or {})
+    payload["plantMatches"] = [
+        {
+            "plantId": plant_id,
+            "aliases": ["openclaw_intent_classifier"],
+        }
+        for plant_id in plant_ids
+    ]
+    payload["openclawIntentClassification"] = classification
+    scoped["payload"] = payload
+    scoped["plant_id"] = plant_ids[0]
+    return scoped
+
+
+def classify_command_intent_with_openclaw(command: dict[str, Any]) -> dict[str, Any] | None:
+    if not should_classify_intent_with_openclaw(command):
+        return None
+
+    try:
+        raw_reply = run_openclaw(build_intent_classification_prompt(command))
+        parsed = extract_json_object(raw_reply)
+    except Exception:
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+
+    intent = str(parsed.get("intent") or "").strip().lower()
+    confidence = optional_float(parsed.get("confidence"))
+    if confidence is None:
+        confidence = 0.0
+    plant_ids = normalize_classified_plant_ids(parsed.get("plants") or parsed.get("plantIds"))
+    if not plant_ids and intent == "camera_snapshot":
+        plant_ids = ["basil-001", "strawberry-001"]
+
+    return {
+        "intent": intent,
+        "plants": plant_ids,
+        "confidence": max(0.0, min(1.0, confidence)),
+        "reason": str(parsed.get("reason") or "").strip(),
+        "raw": parsed,
+    }
+
+
 def process_camera_snapshot_command(command: dict[str, Any]) -> dict[str, Any]:
-    captured = capture_usb_camera(command)
-    image_url = str(captured.get("r2Url") or "").strip() or build_public_media_url(captured.get("resizedPath"))
-    if not image_url:
-        raise RuntimeError("captured image has no public URL")
-    reply_text = build_camera_snapshot_reply(command, captured, image_url)
-    messages = build_line_image_messages(reply_text, image_url)
+    target_plants = target_plants_for_snapshot(command)
+    captures: list[dict[str, Any]] = []
+    failures: list[dict[str, str]] = []
+
+    for plant_id in target_plants:
+        scoped_command = with_command_plant(command, plant_id)
+        try:
+            captured = capture_usb_camera(scoped_command)
+            image_url = str(captured.get("r2Url") or "").strip() or build_public_media_url(captured.get("resizedPath"))
+            if not image_url:
+                raise RuntimeError("captured image has no public URL")
+            captures.append(
+                {
+                    "plantId": plant_id,
+                    "label": label_for_plant(plant_id),
+                    "captured": captured,
+                    "imageUrl": image_url,
+                }
+            )
+        except Exception as error:
+            failures.append({"plantId": plant_id, "label": label_for_plant(plant_id), "error": str(error)})
+
+    if not captures:
+        detail = "; ".join(f"{item['label']}: {item['error']}" for item in failures)
+        raise RuntimeError(f"camera capture failed for all targets: {detail}")
+
+    if len(captures) == 1 and not failures:
+        captured = captures[0]["captured"]
+        image_url = captures[0]["imageUrl"]
+        reply_text = build_camera_snapshot_reply(with_command_plant(command, captures[0]["plantId"]), captured, image_url)
+        messages = build_line_image_messages(reply_text, image_url)
+    else:
+        lines = ["いま撮影しました。"]
+        lines.extend(
+            f"{item['label']}: {item['captured'].get('angle', '-')}/{item['captured'].get('camera', '-')}"
+            for item in captures
+        )
+        for item in failures:
+            lines.append(f"{item['label']}: 撮影失敗（{trim_reply(item['error'], 80)}）")
+        reply_text = trim_reply("\n".join(lines), CONFIG.max_reply_chars)
+        messages = build_line_multi_image_messages(reply_text, [str(item["imageUrl"]) for item in captures])
+
     line_response = send_line_messages(command, messages)
+    action_results = [
+        {
+            "type": "capture_image",
+            "status": "completed",
+            "plantId": item["plantId"],
+            "summary": f"{item['label']}の画像を撮影しました。",
+            "imageUrl": item["imageUrl"],
+            "capturedAt": item["captured"].get("capturedAt"),
+            "angle": item["captured"].get("angle"),
+            "camera": item["captured"].get("camera"),
+        }
+        for item in captures
+    ]
+    action_results.extend(
+        {
+            "type": "capture_image",
+            "status": "failed",
+            "plantId": item["plantId"],
+            "summary": f"{item['label']}の撮影に失敗しました。",
+            "error": item["error"],
+        }
+        for item in failures
+    )
+    mark_completed(command, reply_text, line_response, [], True, action_results)
+    return {
+        "commandId": command["command_id"],
+        "status": "completed",
+        "reply": reply_text,
+        "imageUrls": [item["imageUrl"] for item in captures],
+        "capturedAt": captures[-1]["captured"].get("capturedAt"),
+        "failures": failures,
+        "savedGrowLogs": 0,
+    }
+
+
+def process_mobile_view_url_command(command: dict[str, Any]) -> dict[str, Any]:
+    view_url = build_mobile_view_url(command)
+    reply_text = build_mobile_view_reply(command, view_url)
+    line_response = send_reply(command, reply_text)
     mark_completed(command, reply_text, line_response, [], True)
     return {
         "commandId": command["command_id"],
         "status": "completed",
         "reply": reply_text,
-        "imageUrl": image_url,
-        "capturedAt": captured.get("capturedAt"),
+        "viewUrl": view_url,
         "savedGrowLogs": 0,
     }
 
@@ -1069,22 +1705,26 @@ def execute_actions(command: dict[str, Any], actions: list[dict[str, Any]]) -> t
                 continue
 
             if action_type == "capture_image":
-                captured = capture_usb_camera(command)
-                image_url = str(captured.get("r2Url") or "").strip() or build_public_media_url(
-                    captured.get("resizedPath")
-                )
-                if not image_url:
-                    raise RuntimeError("captured image has no public URL")
-                action_results.append(
-                    {
-                        "type": action_type,
-                        "status": "completed",
-                        "summary": "いまの画像を撮影しました。",
-                        "imageUrl": image_url,
-                        "capturedAt": captured.get("capturedAt"),
-                        "angle": captured.get("angle"),
-                    }
-                )
+                for plant_id in target_plants_for_snapshot(command):
+                    scoped_command = with_command_plant(command, plant_id)
+                    captured = capture_usb_camera(scoped_command)
+                    image_url = str(captured.get("r2Url") or "").strip() or build_public_media_url(
+                        captured.get("resizedPath")
+                    )
+                    if not image_url:
+                        raise RuntimeError("captured image has no public URL")
+                    action_results.append(
+                        {
+                            "type": action_type,
+                            "status": "completed",
+                            "plantId": plant_id,
+                            "summary": f"{label_for_plant(plant_id)}の画像を撮影しました。",
+                            "imageUrl": image_url,
+                            "capturedAt": captured.get("capturedAt"),
+                            "angle": captured.get("angle"),
+                            "camera": captured.get("camera"),
+                        }
+                    )
                 continue
 
             if action_type == "read_sensor":
@@ -1188,6 +1828,9 @@ def send_reply_with_action_results(
 def deterministic_result(command: dict[str, Any]) -> dict[str, Any] | None:
     command_type = command["command_type"]
     payload = command.get("payload") or {}
+
+    if command_type == "status_query":
+        return deterministic_status_result(command)
 
     if command_type == "confirmation_response":
         result = payload.get("confirmationResult")
@@ -1308,8 +1951,23 @@ def mark_failed(command: dict[str, Any], error: Exception) -> None:
 
 def process_command(command: dict[str, Any]) -> dict[str, Any]:
     try:
+        if is_mobile_view_url_request(command):
+            return process_mobile_view_url_command(command)
         if is_camera_snapshot_request(command):
             return process_camera_snapshot_command(command)
+        classified_intent = classify_command_intent_with_openclaw(command)
+        if (
+            classified_intent
+            and classified_intent["intent"] == "camera_snapshot"
+            and classified_intent["confidence"] >= CONFIG.intent_confidence_threshold
+        ):
+            return process_camera_snapshot_command(
+                command_with_classified_plant_matches(
+                    command,
+                    classified_intent["plants"],
+                    classified_intent,
+                )
+            )
         result = deterministic_result(command)
         if result is None:
             context = load_recent_context(command["plant_id"])

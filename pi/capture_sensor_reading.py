@@ -34,6 +34,14 @@ def first_number(payload: dict[str, Any], keys: tuple[str, ...]) -> float | None
     return None
 
 
+def valid_percent(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if value < 0 or value > 100:
+        return None
+    return value
+
+
 @dataclass
 class Config:
     base_dir: Path
@@ -43,6 +51,7 @@ class Config:
     sensor_url: str
     source: str
     timeout_sec: int
+    soil_raw_tolerance: int
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -51,6 +60,7 @@ class Config:
             os.getenv("PROJECT_NAE_DB_PATH", str(base_dir / "db" / "project-nae.sqlite"))
         ).expanduser()
         timeout_raw = os.getenv("PROJECT_NAE_SENSOR_TIMEOUT_SEC", "15").strip()
+        soil_raw_tolerance_raw = os.getenv("PROJECT_NAE_SOIL_RAW_TOLERANCE", "150").strip()
         return cls(
             base_dir=base_dir,
             db_path=db_path,
@@ -59,6 +69,7 @@ class Config:
             sensor_url=os.getenv("PROJECT_NAE_SENSOR_URL", "").strip(),
             source=os.getenv("PROJECT_NAE_SENSOR_SOURCE", "esp32").strip(),
             timeout_sec=int(timeout_raw),
+            soil_raw_tolerance=int(soil_raw_tolerance_raw),
         )
 
     def validate(self) -> None:
@@ -72,6 +83,8 @@ class Config:
             raise RuntimeError("sensor source must be esp32, switchbot, or manual")
         if self.timeout_sec <= 0:
             raise RuntimeError("sensor timeout must be > 0")
+        if self.soil_raw_tolerance < 0:
+            raise RuntimeError("soil raw tolerance must be >= 0")
 
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
@@ -167,21 +180,46 @@ def fetch_sensor_payload(config: Config) -> dict[str, Any]:
 
 def normalize_sensor_payload(payload: dict[str, Any]) -> dict[str, float | None]:
     return {
-        "soil_moisture": first_number(
-            payload,
-            (
-                "soil_moisture",
-                "soilMoisture",
-                "soil_moisture_percent",
-                "soilMoisturePercent",
-                "moisture",
-                "moisture_percent",
-                "moisturePercent",
+        "soil_moisture": valid_percent(
+            first_number(
+                payload,
+                (
+                    "soil_moisture",
+                    "soilMoisture",
+                    "soil_moisture_percent",
+                    "soilMoisturePercent",
+                    "moisture",
+                    "moisture_percent",
+                    "moisturePercent",
+                ),
             ),
         ),
         "temperature": first_number(payload, ("temperature", "temperature_c", "temperatureC", "temp", "temp_c")),
         "humidity": first_number(payload, ("humidity", "humidity_percent", "humidityPercent")),
         "light": first_number(payload, ("light", "lux", "illuminance", "illuminance_lux")),
+    }
+
+
+def soil_calibration_warning(payload: dict[str, Any], tolerance: int) -> dict[str, Any] | None:
+    raw = first_number(payload, ("raw", "soil_raw", "soilRaw", "adc", "adc_raw", "adcRaw"))
+    dry = first_number(payload, ("dry", "dry_value", "dryValue"))
+    wet = first_number(payload, ("wet", "wet_value", "wetValue"))
+    if raw is None or dry is None or wet is None or dry == wet:
+        return None
+
+    lower = min(dry, wet) - tolerance
+    upper = max(dry, wet) + tolerance
+    if lower <= raw <= upper:
+        return None
+
+    return {
+        "reason": "soil_raw_outside_calibration_range",
+        "raw": raw,
+        "dry": dry,
+        "wet": wet,
+        "tolerance": tolerance,
+        "expectedMin": lower,
+        "expectedMax": upper,
     }
 
 
@@ -259,7 +297,10 @@ def main() -> int:
     try:
         payload = payload_override if payload_override is not None else fetch_sensor_payload(config)
         values = normalize_sensor_payload(payload)
-        if all(value is None for value in values.values()):
+        warning = soil_calibration_warning(payload, config.soil_raw_tolerance)
+        if warning is not None:
+            values["soil_moisture"] = None
+        if all(value is None for value in values.values()) and warning is None:
             raise RuntimeError("sensor payload did not contain any supported numeric fields")
         log_id = insert_sensor_log(
             connection,
@@ -268,6 +309,17 @@ def main() -> int:
             payload=payload,
             values=values,
         )
+        if warning is not None:
+            log_system_event(
+                connection,
+                level="warn",
+                source=config.source,
+                device_id=config.device_id,
+                plant_id=config.plant_id,
+                event_type="sensor_reading_suspect",
+                message="Sensor raw value is outside the calibrated range",
+                detail={"logId": log_id, **warning},
+            )
         log_system_event(
             connection,
             level="info",
@@ -288,6 +340,7 @@ def main() -> int:
                     "deviceId": config.device_id,
                     "timestamp": timestamp,
                     **values,
+                    "warning": warning,
                 },
                 ensure_ascii=False,
             )

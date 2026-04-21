@@ -71,6 +71,29 @@ function getImageUploadPath(): string {
   return "/api/image-upload";
 }
 
+function getPublicMediaBaseUrl(request: Request, env: RuntimeEnv): string {
+  const configured = cleanSecret(env.IMAGE_PUBLIC_BASE_URL);
+  if (configured && !configured.includes("PLACEHOLDER")) {
+    return configured.replace(/\/+$/, "");
+  }
+  return `${new URL(request.url).origin}/media`;
+}
+
+function parseMediaR2Key(pathname: string): string | null {
+  if (!pathname.startsWith("/media/")) {
+    return null;
+  }
+  try {
+    return pathname
+      .slice("/media/".length)
+      .split("/")
+      .map((segment) => decodeURIComponent(segment))
+      .join("/");
+  } catch {
+    return null;
+  }
+}
+
 function isLineVerificationRequest(request: Request, bodyText: string): boolean {
   const userAgent = request.headers.get("user-agent") ?? "";
   if (!userAgent.startsWith("LineBotWebhook/")) {
@@ -166,6 +189,26 @@ function buildPublicImageUrl(baseUrl: string, r2Key: string): string {
   return `${trimmedBase}/${encodedKey}`;
 }
 
+async function handleMediaGet(request: Request, env: RuntimeEnv, r2Key: string): Promise<Response> {
+  if (!r2Key || !isAllowedR2Key(r2Key) || !r2Key.startsWith("images/")) {
+    return badRequest("invalid_media_key");
+  }
+
+  const object = await env.MEDIA_BUCKET.get(r2Key);
+  if (object === null) {
+    return notFound();
+  }
+
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  headers.set("etag", object.httpEtag);
+  if (!headers.has("cache-control")) {
+    headers.set("cache-control", "public, max-age=3600");
+  }
+
+  return new Response(object.body, { headers });
+}
+
 async function handleImageUpload(request: Request, env: RuntimeEnv): Promise<Response> {
   const uploadToken = cleanSecret(env.IMAGE_UPLOAD_TOKEN);
   if (!uploadToken) {
@@ -175,10 +218,7 @@ async function handleImageUpload(request: Request, env: RuntimeEnv): Promise<Res
     return unauthorized("invalid_image_upload_token");
   }
 
-  const publicBaseUrl = cleanSecret(env.IMAGE_PUBLIC_BASE_URL);
-  if (!publicBaseUrl) {
-    return serviceUnavailable("image_public_base_url_not_configured");
-  }
+  const publicBaseUrl = getPublicMediaBaseUrl(request, env);
 
   const plantId = cleanHeader(request.headers.get("x-project-nae-plant-id"));
   const angle = cleanHeader(request.headers.get("x-project-nae-angle"));
@@ -350,6 +390,7 @@ export default {
     try {
       if (request.method === "GET" && url.pathname === "/health") {
         const secretPathMode = Boolean(cleanSecret(env.WEBHOOK_PATH_TOKEN));
+        const publicMediaBaseUrl = getPublicMediaBaseUrl(request, env);
         return json({
           ok: true,
           project: env.PROJECT_NAME,
@@ -357,10 +398,16 @@ export default {
           lineConfigured: Boolean(env.LINE_CHANNEL_SECRET),
           piForwardConfigured: Boolean(env.PI_FORWARD_URL),
           imageUploadConfigured: Boolean(env.IMAGE_UPLOAD_TOKEN),
-          imagePublicBaseUrlConfigured: Boolean(env.IMAGE_PUBLIC_BASE_URL),
+          imagePublicBaseUrlConfigured: Boolean(cleanSecret(env.IMAGE_PUBLIC_BASE_URL)),
+          publicMediaBaseUrl,
           lineIngressMode: secretPathMode ? "secret_path" : "signature_verified",
           webhookPathConfigured: secretPathMode,
         });
+      }
+
+      const mediaR2Key = parseMediaR2Key(url.pathname);
+      if ((request.method === "GET" || request.method === "HEAD") && mediaR2Key !== null) {
+        return handleMediaGet(request, env, mediaR2Key);
       }
 
       if (request.method === "POST" && url.pathname === getImageUploadPath()) {

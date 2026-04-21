@@ -19,6 +19,101 @@
 
 ---
 
+## 2026-04-21
+
+### 実装
+
+- USBカメラ撮影後の画像処理にOpenCVモードを追加
+  - `capture_usb_camera.py` が `PROJECT_NAE_IMAGE_PROCESSOR=opencv` の場合、resized画像に crop、CLAHE、軽いシャープ化を適用する
+  - 元画像は従来どおり `{timestamp}_original.jpg` として未加工で保存する
+  - resized画像の `imageFilter` に `opencv:crop=...,clahe=...,sharpen=...` を出力する
+- ESP32土壌水分取得にキャリブレーション範囲ガードを追加
+  - `capture_sensor_reading.py` が `raw` / `dry` / `wet` を持つpayloadで、`raw` が校正範囲から `PROJECT_NAE_SOIL_RAW_TOLERANCE` 以上外れた場合、土壌水分を有効値として保存しない
+  - 異常値は `soil_moisture=NULL` のセンサーログと `sensor_reading_suspect` 警告イベントとして残す
+  - 2026-04-21 11:00 / 12:00 JST の `raw≈1730` / `100%` は水やりイベントがなく、センサーまたは配線由来の異常値として扱う
+- LINEリッチメニュー作成スクリプトを追加
+  - `setup_line_rich_menu.py` が2分割メニュー画像を生成し、LINE Messaging APIでrich menu作成、画像アップロード、default設定を行う
+  - 左ボタンは固定閲覧URL、右ボタンは `画像見せて` message action にする
+
+### 運用
+
+- Raspberry Pi に `python3-opencv` をインストール
+  - `cv2 4.6.0` の import、画像読み込み、画像書き出しを確認
+- イチゴ栽培の成長段階・観察軸を調査して記録
+  - `project-nae-strawberry-growth-guide.md` を追加
+  - 導入・活着、葉とクラウンの充実、開花、果実肥大、ランナーを今後の照合軸にする
+  - Pi本番 `grow_logs` に `care_reference_note` として `5ec7110e-ef54-426b-925c-cdee39ddd7f4` を保存
+  - 水分判断は画像単独で断定せず、土壌水分センサー値・直近水やり・表土の見え方を合わせる方針にした
+- Pi本番の `camera-capture.env` をOpenCV処理に切り替え
+  - crop: `x=235, y=145, width=640, height=640`
+  - `PROJECT_NAE_OPENCV_CLAHE_CLIP_LIMIT=1.25`
+  - `PROJECT_NAE_OPENCV_SHARPEN_AMOUNT=0.15`
+  - 実撮影で `2026-04-21_111823_resized.jpg` が `640x640` のOpenCV処理済み画像になることを確認
+- Pi本番へ土壌水分異常値ガードを反映
+  - `~/project-nae/services/capture_sensor_reading.py` を更新
+  - `~/project-nae/config/sensor-capture.env` に `PROJECT_NAE_SOIL_RAW_TOLERANCE=150` を追加
+  - 異常例 `raw=1728` は `soil_moisture=NULL`、通常例 `raw=3441` は `soil_moisture=0` になることを確認
+  - `project-nae-sensor-capture.service` の手動起動で `2026-04-21 12:49:34 JST` に `soil_moisture=0` を保存できることを確認
+- LINEリッチメニューを本番LINE Botに設定
+  - rich menu id: `richmenu-3b9e3f0d211e752431886200273584e3`
+  - 画像: `~/project-nae/assets/line-rich-menu-project-nae.png` (`2500x843`, 54,661 bytes)
+  - default rich menu として設定済み
+  - `画像見せて` が既存のカメラ撮影ショートカットに一致することをdry-runで確認
+
+---
+
+## 2026-04-20
+
+### 実装
+
+- ESP32土壌水分センサーを稼働対象に変更
+  - ESP32ファームウェアが `/sensor` と `/soil.json` の両方で同じJSONを返すようにした
+  - JSONに既存の `moisture` に加えて `soil_moisture` を追加
+  - Pi側 `capture_sensor_reading.py` は `moisture=-1` など0〜100%外の土壌水分値を無効値として扱う
+- LINEのイチゴ状態応答で土壌水分を見やすく表示
+  - `土壌水分` / `土の水分` / `水分` を状態質問として分類
+  - イチゴの状態応答では `土壌水分: X%（状態ラベル） HH:MM時点` を先頭に表示
+  - 現在はキャリブレーション調整中の表示値として明記
+
+### 運用
+
+- `project-nae-sensor-capture.timer` を毎時00分のESP32土壌水分取得timerとして有効化する方針に変更
+- Pi側の既定URLは既存ファームでも動く `http://esp32-project-nae.local/soil.json` に変更
+- ESP32光量センサーは未接続扱いのまま、土壌水分のみ先行稼働する
+- Pi本番へLINE分類・返信生成の更新を反映し、`イチゴの土壌水分どう？` が土壌水分値つきの返信になることを確認
+
+---
+
+## 2026-04-19
+
+### 実装
+
+- LINE受信時の作物ルーティングを追加
+  - `line_webhook_receiver.py` が `イチゴ` / `いちご` / `苺` / `strawberry` を含むLINE文を `strawberry-001` に振り分ける
+  - `バジル` / `basil` は `basil-001` に振り分ける
+  - 複数作物が同時に出た場合は現状の既定 `PROJECT_NAE_PLANT_ID` を使う
+- バジル発芽予測コンテキストに過去実測の参照を追加
+  - `process_line_openclaw_commands.py` と `send_line_report.py` が `grow_logs` の発芽観察ログを `context.germination.historicalOutcomes` として渡す
+  - 今後のLINE応答・定期レポートで、同じ作物の過去実測として「前回は約X℃日で発芽」を補足できるようにした
+
+### 運用
+
+- Raspberry Pi に `sqlite3` CLI をインストール
+  - `sqlite3 --version` で `3.40.1` を確認
+- イチゴ苗の試験栽培開始を記録
+  - `plant_id=strawberry-001`
+  - 既存topカメラで撮影し、大きなイチゴ葉が画面右側、バジル鉢が画面左側に入ることを確認
+  - `grow_logs` に購入苗の導入・カメラ確認ログを保存
+- USBカメラ設定を改善
+  - 既存設定は `1280x720` 撮影後に `1024x576` へ縮小していた
+  - USBカメラが対応する `1280x960` で試し撮りし、縦方向の情報量が増えることを確認
+  - Pi本番の `camera-capture.env` を `PROJECT_NAE_CAPTURE_HEIGHT=960` / `PROJECT_NAE_RESIZED_WIDTH=1280` に更新
+- バジル発芽の実測を記録
+  - `plant_id=basil-001`
+  - `2026-04-18` に発芽確認
+  - 播種から約8日後、室温ベース単純積算温度は約 `166.4℃日`
+  - 次回以降の発芽予測の校正データとして `grow_logs.detail.temperatureSumAtGerminationCelsiusDays` に保存
+
 ## 2026-04-13
 
 ### 運用
@@ -203,7 +298,7 @@
   - 既存の `Airtable_ダチョウ/.env` から `SWITCHBOT_TOKEN` / `SWITCHBOT_SECRET` をコピー
   - `ハブ２ 家用` のHub 2デバイスIDとPlug Mini IDを設定
 - 現行運用間隔を整理
-  - ESP32は未設置のため、`project-nae-sensor-capture.timer` は有効化しない
+  - 当時はESP32未設置のため、`project-nae-sensor-capture.timer` は有効化しない
   - SwitchBot温湿度取得は1時間に1回
   - Airtable同期は1時間に1回
   - 水やり判断は6時間に1回

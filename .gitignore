@@ -7,3 +7,7 @@ __pycache__/
 *.pyc
 node_modules/
 .playwright-cli/
+.local/
+.arduino-build/
+pi-camera-*.jpg
+pi-camera-*.jpeg

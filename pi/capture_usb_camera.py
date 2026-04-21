@@ -37,7 +37,15 @@ class Config:
     input_format: str
     capture_width: int | None
     capture_height: int | None
+    crop_x: int | None
+    crop_y: int | None
+    crop_width: int | None
+    crop_height: int | None
     resized_width: int
+    image_processor: str
+    opencv_clahe_clip_limit: float
+    opencv_sharpen_amount: float
+    opencv_jpeg_quality: int
     analysis_version: str
     angle: str
     camera_name: str
@@ -61,7 +69,21 @@ class Config:
         input_format = os.getenv("PROJECT_NAE_CAMERA_INPUT_FORMAT", "").strip()
         capture_width = parse_optional_int(os.getenv("PROJECT_NAE_CAPTURE_WIDTH"))
         capture_height = parse_optional_int(os.getenv("PROJECT_NAE_CAPTURE_HEIGHT"))
+        crop_x = parse_optional_int(os.getenv("PROJECT_NAE_IMAGE_CROP_X"))
+        crop_y = parse_optional_int(os.getenv("PROJECT_NAE_IMAGE_CROP_Y"))
+        crop_width = parse_optional_int(os.getenv("PROJECT_NAE_IMAGE_CROP_WIDTH"))
+        crop_height = parse_optional_int(os.getenv("PROJECT_NAE_IMAGE_CROP_HEIGHT"))
         resized_width = parse_optional_int(os.getenv("PROJECT_NAE_RESIZED_WIDTH")) or 1024
+        image_processor = os.getenv("PROJECT_NAE_IMAGE_PROCESSOR", "ffmpeg").strip() or "ffmpeg"
+        opencv_clahe_clip_limit = parse_optional_float(
+            os.getenv("PROJECT_NAE_OPENCV_CLAHE_CLIP_LIMIT")
+        ) or 1.25
+        opencv_sharpen_amount = parse_optional_float(
+            os.getenv("PROJECT_NAE_OPENCV_SHARPEN_AMOUNT")
+        )
+        if opencv_sharpen_amount is None:
+            opencv_sharpen_amount = 0.15
+        opencv_jpeg_quality = parse_optional_int(os.getenv("PROJECT_NAE_OPENCV_JPEG_QUALITY")) or 94
         analysis_version = os.getenv("PROJECT_NAE_ANALYSIS_VERSION", "usb-camera-v1").strip() or "usb-camera-v1"
         angle = os.getenv("PROJECT_NAE_CAMERA_ANGLE", "top").strip() or "top"
         camera_name = os.getenv("PROJECT_NAE_CAMERA_NAME", "pi_cam").strip() or "pi_cam"
@@ -79,7 +101,15 @@ class Config:
             input_format=input_format,
             capture_width=capture_width,
             capture_height=capture_height,
+            crop_x=crop_x,
+            crop_y=crop_y,
+            crop_width=crop_width,
+            crop_height=crop_height,
             resized_width=resized_width,
+            image_processor=image_processor,
+            opencv_clahe_clip_limit=opencv_clahe_clip_limit,
+            opencv_sharpen_amount=opencv_sharpen_amount,
+            opencv_jpeg_quality=opencv_jpeg_quality,
             analysis_version=analysis_version,
             angle=angle,
             camera_name=camera_name,
@@ -101,10 +131,32 @@ class Config:
             raise RuntimeError("RTSP transport must be tcp or udp")
         if self.resized_width <= 0:
             raise RuntimeError("resized width must be > 0")
+        if self.image_processor not in {"ffmpeg", "opencv"}:
+            raise RuntimeError("image processor must be ffmpeg or opencv")
         if self.capture_width is not None and self.capture_width <= 0:
             raise RuntimeError("capture width must be > 0")
         if self.capture_height is not None and self.capture_height <= 0:
             raise RuntimeError("capture height must be > 0")
+        crop_values = [self.crop_x, self.crop_y, self.crop_width, self.crop_height]
+        if any(value is not None for value in crop_values):
+            if any(value is None for value in crop_values):
+                raise RuntimeError(
+                    "image crop requires PROJECT_NAE_IMAGE_CROP_X, Y, WIDTH, and HEIGHT"
+                )
+            if self.crop_x is not None and self.crop_x < 0:
+                raise RuntimeError("image crop x must be >= 0")
+            if self.crop_y is not None and self.crop_y < 0:
+                raise RuntimeError("image crop y must be >= 0")
+            if self.crop_width is not None and self.crop_width <= 0:
+                raise RuntimeError("image crop width must be > 0")
+            if self.crop_height is not None and self.crop_height <= 0:
+                raise RuntimeError("image crop height must be > 0")
+        if self.opencv_clahe_clip_limit < 0:
+            raise RuntimeError("OpenCV CLAHE clip limit must be >= 0")
+        if self.opencv_sharpen_amount < 0:
+            raise RuntimeError("OpenCV sharpen amount must be >= 0")
+        if not 1 <= self.opencv_jpeg_quality <= 100:
+            raise RuntimeError("OpenCV JPEG quality must be between 1 and 100")
         if not shutil.which(self.ffmpeg_bin):
             raise RuntimeError(f"ffmpeg not found: {self.ffmpeg_bin}")
         ffprobe_bin = self.ffmpeg_bin.replace("ffmpeg", "ffprobe") if "ffmpeg" in self.ffmpeg_bin else "ffprobe"
@@ -120,6 +172,12 @@ def parse_optional_int(raw: str | None) -> int | None:
     if raw is None or raw.strip() == "":
         return None
     return int(raw)
+
+
+def parse_optional_float(raw: str | None) -> float | None:
+    if raw is None or raw.strip() == "":
+        return None
+    return float(raw)
 
 
 def is_rtsp_source(camera_device: str) -> bool:
@@ -268,8 +326,49 @@ def capture_original(config: Config, output_path: Path) -> None:
     run_ffmpeg(command)
 
 
+def build_video_filter(config: Config) -> str:
+    filters = []
+    if (
+        config.crop_x is not None
+        and config.crop_y is not None
+        and config.crop_width is not None
+        and config.crop_height is not None
+    ):
+        filters.append(
+            f"crop={config.crop_width}:{config.crop_height}:{config.crop_x}:{config.crop_y}"
+        )
+    filters.append(f"scale=min({config.resized_width}\\,iw):-2")
+    return ",".join(filters)
+
+
+def build_image_filter(config: Config) -> str:
+    if config.image_processor == "opencv":
+        parts = []
+        if (
+            config.crop_x is not None
+            and config.crop_y is not None
+            and config.crop_width is not None
+            and config.crop_height is not None
+        ):
+            parts.append(
+                f"crop={config.crop_width}:{config.crop_height}:{config.crop_x}:{config.crop_y}"
+            )
+        parts.extend(
+            [
+                f"scale=min({config.resized_width},iw)",
+                f"clahe={config.opencv_clahe_clip_limit:g}",
+                f"sharpen={config.opencv_sharpen_amount:g}",
+            ]
+        )
+        return "opencv:" + ",".join(parts)
+    return build_video_filter(config)
+
+
 def create_resized(config: Config, original_path: Path, resized_path: Path) -> None:
-    scale_filter = f"scale=min({config.resized_width}\\,iw):-2"
+    if config.image_processor == "opencv":
+        create_resized_opencv(config, original_path, resized_path)
+        return
+
     command = [
         config.ffmpeg_bin,
         "-hide_banner",
@@ -279,10 +378,80 @@ def create_resized(config: Config, original_path: Path, resized_path: Path) -> N
         "-i",
         str(original_path),
         "-vf",
-        scale_filter,
+        build_video_filter(config),
         str(resized_path),
     ]
     run_ffmpeg(command)
+
+
+def create_resized_opencv(config: Config, original_path: Path, resized_path: Path) -> None:
+    try:
+        import cv2  # type: ignore[import-not-found]
+    except Exception as error:
+        raise RuntimeError(
+            "OpenCV image processor requested, but python3 OpenCV is not available"
+        ) from error
+
+    image = cv2.imread(str(original_path))
+    if image is None:
+        raise RuntimeError(f"OpenCV failed to read image: {original_path}")
+
+    if (
+        config.crop_x is not None
+        and config.crop_y is not None
+        and config.crop_width is not None
+        and config.crop_height is not None
+    ):
+        image_height, image_width = image.shape[:2]
+        crop_right = config.crop_x + config.crop_width
+        crop_bottom = config.crop_y + config.crop_height
+        if crop_right > image_width or crop_bottom > image_height:
+            raise RuntimeError(
+                "image crop exceeds source dimensions: "
+                f"crop={config.crop_width}x{config.crop_height}+{config.crop_x}+{config.crop_y}, "
+                f"source={image_width}x{image_height}"
+            )
+        image = image[config.crop_y:crop_bottom, config.crop_x:crop_right]
+
+    if config.opencv_clahe_clip_limit > 0:
+        lab_image = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        lightness, channel_a, channel_b = cv2.split(lab_image)
+        clahe = cv2.createCLAHE(
+            clipLimit=config.opencv_clahe_clip_limit,
+            tileGridSize=(8, 8),
+        )
+        lightness = clahe.apply(lightness)
+        image = cv2.merge((lightness, channel_a, channel_b))
+        image = cv2.cvtColor(image, cv2.COLOR_LAB2BGR)
+
+    if config.opencv_sharpen_amount > 0:
+        blurred = cv2.GaussianBlur(image, (0, 0), 0.8)
+        image = cv2.addWeighted(
+            image,
+            1.0 + config.opencv_sharpen_amount,
+            blurred,
+            -config.opencv_sharpen_amount,
+            0,
+        )
+
+    image_height, image_width = image.shape[:2]
+    target_width = min(config.resized_width, image_width)
+    if target_width != image_width:
+        target_height = max(1, round(image_height * target_width / image_width))
+        image = cv2.resize(
+            image,
+            (target_width, target_height),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    resized_path.parent.mkdir(parents=True, exist_ok=True)
+    ok = cv2.imwrite(
+        str(resized_path),
+        image,
+        [int(cv2.IMWRITE_JPEG_QUALITY), config.opencv_jpeg_quality],
+    )
+    if not ok:
+        raise RuntimeError(f"OpenCV failed to write image: {resized_path}")
 
 
 def build_r2_key(plant_id: str, angle: str, stamp: str) -> str:
@@ -307,6 +476,7 @@ def upload_resized_image(
         data=image_path.read_bytes(),
         headers={
             "Content-Type": "image/jpeg",
+            "User-Agent": "project-nae-camera-capture/1.0",
             "Authorization": f"Bearer {config.image_upload_token}",
             "x-project-nae-plant-id": plant_id,
             "x-project-nae-camera": camera,
@@ -389,7 +559,15 @@ def parse_args(config: Config) -> Config:
     parser.add_argument("--input-format", default=config.input_format)
     parser.add_argument("--capture-width", type=int, default=config.capture_width)
     parser.add_argument("--capture-height", type=int, default=config.capture_height)
+    parser.add_argument("--crop-x", type=int, default=config.crop_x)
+    parser.add_argument("--crop-y", type=int, default=config.crop_y)
+    parser.add_argument("--crop-width", type=int, default=config.crop_width)
+    parser.add_argument("--crop-height", type=int, default=config.crop_height)
     parser.add_argument("--resized-width", type=int, default=config.resized_width)
+    parser.add_argument("--image-processor", choices=["ffmpeg", "opencv"], default=config.image_processor)
+    parser.add_argument("--opencv-clahe-clip-limit", type=float, default=config.opencv_clahe_clip_limit)
+    parser.add_argument("--opencv-sharpen-amount", type=float, default=config.opencv_sharpen_amount)
+    parser.add_argument("--opencv-jpeg-quality", type=int, default=config.opencv_jpeg_quality)
     parser.add_argument("--analysis-version", default=config.analysis_version)
     parser.add_argument("--angle", default=config.angle)
     parser.add_argument("--camera-name", default=config.camera_name)
@@ -404,7 +582,15 @@ def parse_args(config: Config) -> Config:
     config.input_format = args.input_format.strip()
     config.capture_width = args.capture_width
     config.capture_height = args.capture_height
+    config.crop_x = args.crop_x
+    config.crop_y = args.crop_y
+    config.crop_width = args.crop_width
+    config.crop_height = args.crop_height
     config.resized_width = args.resized_width
+    config.image_processor = args.image_processor
+    config.opencv_clahe_clip_limit = args.opencv_clahe_clip_limit
+    config.opencv_sharpen_amount = args.opencv_sharpen_amount
+    config.opencv_jpeg_quality = args.opencv_jpeg_quality
     config.analysis_version = args.analysis_version.strip() or config.analysis_version
     config.angle = args.angle.strip()
     config.camera_name = args.camera_name.strip()
@@ -471,6 +657,7 @@ def main() -> int:
                         "r2Key": resized_r2_key,
                         "r2Url": resized_r2_url,
                         "localPath": str(resized_path),
+                        "imageFilter": build_image_filter(config),
                     },
                 )
             except urllib.error.HTTPError as error:
@@ -550,6 +737,7 @@ def main() -> int:
                 "cameraDevice": config.camera_device,
                 "originalPath": str(original_path),
                 "resizedPath": str(resized_path),
+                "imageFilter": build_image_filter(config),
             },
         )
         connection.commit()
@@ -561,6 +749,7 @@ def main() -> int:
             "cameraDevice": config.camera_device,
             "originalPath": str(original_path),
             "resizedPath": str(resized_path),
+            "imageFilter": build_image_filter(config),
             "error": str(error),
         }
         log_system_event(
@@ -589,6 +778,7 @@ def main() -> int:
                 "resizedImageId": resized_image_id,
                 "originalPath": str(original_path),
                 "resizedPath": str(resized_path),
+                "imageFilter": build_image_filter(config),
                 "r2Key": resized_r2_key,
                 "r2Url": resized_r2_url,
             },

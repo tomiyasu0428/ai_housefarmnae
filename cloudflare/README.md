@@ -40,6 +40,8 @@ This matches the role split in
   reserved for a future strict signature-verified mode when fallback token mode is disabled
 - `POST /api/image-upload`
   authenticated Raspberry Pi image upload endpoint for resized JPEGs
+- `GET /media/images/...`
+  public HTTPS image delivery endpoint backed by R2, suitable for LINE image messages
 - `GET /health`
   simple health check without returning the secret webhook path
 
@@ -81,6 +83,9 @@ Set the public configuration in [wrangler.jsonc](./wrangler.jsonc):
 `PI_FORWARD_URL` は、Cloudflare から到達できる HTTPS URL にする。
 V1では Raspberry Pi のローカルLANアドレスではなく、Cloudflare Tunnel などの公開入口を想定する。
 `IMAGE_PUBLIC_BASE_URL` は R2 Public Bucket か custom domain の base URL にする。
+未設定、または placeholder のままの場合、Worker はアップロードレスポンスの
+`r2Url` として `https://<worker-domain>/media/<r2-key>` を返す。
+この場合、R2 Public Bucket を有効化しなくても LINE に渡せる HTTPS 画像URLを作れる。
 
 ### Current deploy note
 
@@ -115,6 +120,12 @@ The image upload URL is:
 
 ```text
 https://<your-worker-domain>/api/image-upload
+```
+
+Uploaded images are available through the Worker:
+
+```text
+https://<your-worker-domain>/media/images/<plant_id>/<angle>/<timestamp>_resized.jpg
 ```
 
 ## Raspberry Pi side contract

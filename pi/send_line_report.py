@@ -56,10 +56,24 @@ def trim_text(text: str, max_chars: int) -> str:
     return cleaned[: max(0, max_chars - 1)].rstrip() + "…"
 
 
+def parse_csv_values(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    values: list[str] = []
+    for item in raw.split(","):
+        value = item.strip()
+        if value and value not in values:
+            values.append(value)
+    return values
+
+
 GERMINATION_TARGET_TEMP_SUM_C = 100.0
 GERMINATION_TARGET_TEMP_SUM_LOWER_C = 80.0
 GERMINATION_TARGET_TEMP_SUM_UPPER_C = 120.0
 GERMINATION_RECENT_DAYS = 3
+GERMINATION_EVENT_TYPES = {"germination", "sprouting", "発芽"}
+GERMINATION_PHASES = {"germinated", "sprouted", "発芽済み"}
+GERMINATION_OUTCOME_LIMIT = 5
 
 
 @dataclass
@@ -68,6 +82,7 @@ class Config:
     db_path: Path
     media_root: Path
     plant_id: str
+    plant_ids: list[str]
     recipient_id: str
     report_type: str
     camera_stale_minutes: int
@@ -93,11 +108,14 @@ class Config:
             os.getenv("PROJECT_NAE_MEDIA_ROOT", str(base_dir / "media"))
         ).expanduser()
         today_local = datetime.now().astimezone().strftime("%Y-%m-%d")
+        plant_id = os.getenv("PROJECT_NAE_PLANT_ID", "").strip()
+        plant_ids = parse_csv_values(os.getenv("PROJECT_NAE_REPORT_PLANT_IDS", "")) or ([plant_id] if plant_id else [])
         return cls(
             base_dir=base_dir,
             db_path=db_path,
             media_root=media_root,
-            plant_id=os.getenv("PROJECT_NAE_PLANT_ID", "").strip(),
+            plant_id=plant_id,
+            plant_ids=plant_ids,
             recipient_id=os.getenv("PROJECT_NAE_LINE_RECIPIENT_ID", "").strip(),
             report_type=os.getenv("PROJECT_NAE_REPORT_TYPE", "status_snapshot").strip() or "status_snapshot",
             camera_stale_minutes=int(os.getenv("PROJECT_NAE_CAMERA_STALE_MINUTES", "90")),
@@ -120,8 +138,9 @@ class Config:
         )
 
     def validate(self) -> None:
-        if not self.plant_id:
-            raise RuntimeError("PROJECT_NAE_PLANT_ID or --plant-id is required")
+        if not self.plant_ids:
+            raise RuntimeError("PROJECT_NAE_REPORT_PLANT_IDS, PROJECT_NAE_PLANT_ID, --plant-ids, or --plant-id is required")
+        self.plant_id = self.plant_ids[0]
         if not self.recipient_id:
             raise RuntimeError("PROJECT_NAE_LINE_RECIPIENT_ID or --recipient-id is required")
         if not self.access_token:
@@ -196,7 +215,6 @@ def fetch_latest_image(connection: sqlite3.Connection, plant_id: str) -> sqlite3
         SELECT timestamp, camera, angle, local_path, r2_url
         FROM image_metadata
         WHERE plant_id = ?
-          AND angle = 'top'
           AND is_resized = 1
         ORDER BY timestamp DESC
         LIMIT 1
@@ -315,6 +333,78 @@ def is_sowing_detail(detail: object) -> bool:
     }
 
 
+def is_germination_detail(detail: object) -> bool:
+    if not isinstance(detail, dict):
+        return False
+    event_type = str(detail.get("eventType") or detail.get("event_type") or "").strip().lower()
+    phase = str(detail.get("phase") or "").strip().lower()
+    return event_type in GERMINATION_EVENT_TYPES or phase in GERMINATION_PHASES
+
+
+def optional_float(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_germination_outcomes(
+    connection: sqlite3.Connection,
+    crop: str,
+    limit: int = GERMINATION_OUTCOME_LIMIT,
+) -> list[dict[str, object]]:
+    if not table_exists(connection, "grow_logs"):
+        return []
+    rows = connection.execute(
+        """
+        SELECT plant_id, timestamp, summary, detail_json
+        FROM grow_logs
+        WHERE log_kind = 'observation'
+        ORDER BY timestamp DESC
+        LIMIT 200
+        """
+    ).fetchall()
+
+    outcomes: list[dict[str, object]] = []
+    for row in rows:
+        detail = load_json_field(row["detail_json"])
+        if not is_germination_detail(detail):
+            continue
+        detail_crop = str(detail.get("crop") or "").strip().lower() if isinstance(detail, dict) else ""
+        if crop and detail_crop and detail_crop != crop.lower():
+            continue
+        temperature_sum = optional_float(
+            (
+                detail.get("temperatureSumAtGerminationCelsiusDays")
+                or detail.get("observedCelsiusDaysAtGermination")
+                or detail.get("observedCelsiusDays")
+            )
+            if isinstance(detail, dict)
+            else None
+        )
+        outcomes.append(
+            {
+                "plantId": row["plant_id"],
+                "recordedAt": row["timestamp"],
+                "observedLocalDate": (
+                    detail.get("germinatedOnLocalDate") or detail.get("observedLocalDate")
+                    if isinstance(detail, dict)
+                    else None
+                ),
+                "daysSinceSowing": detail.get("daysSinceSowing") if isinstance(detail, dict) else None,
+                "temperatureSumAtGerminationCelsiusDays": (
+                    round(temperature_sum, 1) if temperature_sum is not None else None
+                ),
+                "summary": row["summary"],
+            }
+        )
+        if len(outcomes) >= limit:
+            break
+    return outcomes
+
+
 def whole_days_since(start: datetime, end: datetime | None = None) -> int:
     reference = end or datetime.now(timezone.utc)
     return max(0, (reference.astimezone().date() - start.astimezone().date()).days)
@@ -378,6 +468,7 @@ def fetch_germination_context(
     sown_at = parse_timestamp(str(sowing_context.get("sownAt") or ""))
     if sown_at is None:
         return None
+    historical_outcomes = fetch_germination_outcomes(connection, "basil")
 
     rows = connection.execute(
         """
@@ -412,6 +503,7 @@ def fetch_germination_context(
                 GERMINATION_TARGET_TEMP_SUM_LOWER_C,
                 GERMINATION_TARGET_TEMP_SUM_UPPER_C,
             ],
+            "historicalOutcomes": historical_outcomes,
             "status": "insufficient_temperature_data",
             "note": "播種後の温度データがまだないため発芽予測は保留。",
         }
@@ -479,6 +571,7 @@ def fetch_germination_context(
         "estimatedDaysRemainingRange": [lower_days, upper_days],
         "status": status,
         "daily": daily,
+        "historicalOutcomes": historical_outcomes,
         "note": "SwitchBotの室温の日平均を単純合算した仮説。発芽は本来、培地温の影響を強く受ける。",
     }
 
@@ -654,6 +747,63 @@ def build_report_context(
     }
 
 
+def build_single_plant_report_context(
+    *,
+    connection: sqlite3.Connection,
+    config: Config,
+    plant_id: str,
+) -> dict[str, object]:
+    sensor_row = fetch_latest_sensor(connection, plant_id)
+    image_row = fetch_latest_image(connection, plant_id)
+    watering_row = fetch_watering_rollup(connection, plant_id)
+    sowing_context = fetch_sowing_context(connection, plant_id)
+    germination_context = fetch_germination_context(connection, plant_id, sowing_context)
+    template_message = build_status_snapshot(
+        plant_id=plant_id,
+        sensor_row=sensor_row,
+        image_row=image_row,
+        watering_row=watering_row,
+        germination_context=germination_context,
+    )
+    return {
+        "plantId": plant_id,
+        "templateMessage": template_message,
+        "sensor": sensor_row,
+        "latestImage": row_to_dict(image_row),
+        "watering24h": row_to_dict(watering_row),
+        "sowing": sowing_context,
+        "germination": germination_context,
+        "recentGrowLogs": fetch_recent_grow_logs(connection, plant_id),
+        "recentDecisions": fetch_recent_decisions(connection, plant_id),
+    }
+
+
+def build_multi_report_context(
+    *,
+    connection: sqlite3.Connection,
+    config: Config,
+) -> dict[str, object]:
+    plant_contexts = [
+        build_single_plant_report_context(
+            connection=connection,
+            config=config,
+            plant_id=plant_id,
+        )
+        for plant_id in config.plant_ids
+    ]
+    return {
+        "plantId": config.plant_id,
+        "plantIds": config.plant_ids,
+        "reportType": config.report_type,
+        "reportDate": config.report_date,
+        "generatedAt": utc_now(),
+        "localGeneratedAt": datetime.now().astimezone().replace(microsecond=0).isoformat(),
+        "localDate": datetime.now().astimezone().date().isoformat(),
+        "templateMessage": "\n\n".join(str(item["templateMessage"]) for item in plant_contexts),
+        "plants": plant_contexts,
+    }
+
+
 def build_openclaw_report_prompt(context: dict[str, object]) -> str:
     return "\n".join(
         [
@@ -663,6 +813,8 @@ def build_openclaw_report_prompt(context: dict[str, object]) -> str:
             "方針:",
             "- 日本語で、LINEで読みやすく短く。",
             "- 単なる数値一覧ではなく、播種後日数、直近作業ログ、センサー値、画像更新、水やり状況を統合してください。",
+            "- context.plants がある場合は、各 plantId を別々の株として扱い、バジルとイチゴの両方に短く触れてください。",
+            "- context.plants[].latestImage がある場合は、その株の最新画像時刻と camera/angle を使ってください。",
             "- 事実と推測を混ぜないでください。未取得の項目は未取得と書いてください。",
             "- 今日/昨日/明日などの相対日付は context.localGeneratedAt と context.localDate のJST基準で解釈してください。UTC日付を今日として扱わないでください。",
             "- 温湿度などの数値は context.sensor の値を優先してください。",
@@ -670,6 +822,7 @@ def build_openclaw_report_prompt(context: dict[str, object]) -> str:
             "- context.germination があれば、発芽予測はその値を使ってください。これは室温ベースの仮説なので断定せず、「積算温度ベースではあとN日くらい」と短く書いてください。",
             "- 「積算温度」と言うときは context.germination.observedCelsiusDays を使ってください。",
             "- context.germination.estimatedDaysRemainingRange があれば、必要に応じて「あとN〜M日くらい」のように表現してください。0日は「そろそろ見えてもよい頃」と表現してください。",
+            "- context.germination.historicalOutcomes があれば、同じ作物の過去実測として扱ってください。予測値を断定的に置き換えず、必要なら「前回は約X℃日で発芽」のように補足してください。",
             "- recentGrowLogs から直近の人間作業や観察を1つか2つだけ拾ってください。",
             "- 水やり実行は提案しないでください。必要なら「確認して」とだけ書いてください。",
             "- 最大600文字程度。",
@@ -769,15 +922,45 @@ def build_public_media_url(config: Config, local_path: str | None) -> str | None
     return f"{base_url}/media/{encoded_relative}"
 
 
+def image_url_for_row(config: Config, image_row: sqlite3.Row | None) -> str | None:
+    if image_row is None:
+        return None
+    image_url = image_row["r2_url"]
+    if image_url:
+        return image_url
+    return build_public_media_url(config, image_row["local_path"])
+
+
+def latest_image_urls_for_report(connection: sqlite3.Connection, config: Config) -> list[str]:
+    image_urls: list[str] = []
+    for plant_id in config.plant_ids:
+        image_url = image_url_for_row(config, fetch_latest_image(connection, plant_id))
+        if image_url and image_url not in image_urls:
+            image_urls.append(image_url)
+    return image_urls
+
+
 def build_line_messages(
     message_text: str | None,
     image_url: str | None,
     preview_image_url: str | None,
 ) -> list[dict[str, str]]:
+    image_urls = [image_url] if image_url else []
+    preview_image_urls = [preview_image_url] if preview_image_url else []
+    return build_line_messages_multi(message_text, image_urls, preview_image_urls)
+
+
+def build_line_messages_multi(
+    message_text: str | None,
+    image_urls: list[str],
+    preview_image_urls: list[str] | None = None,
+) -> list[dict[str, str]]:
     messages: list[dict[str, str]] = []
     if message_text:
         messages.append({"type": "text", "text": message_text})
-    if image_url:
+    preview_image_urls = preview_image_urls or []
+    for index, image_url in enumerate(image_urls[:4]):
+        preview_image_url = preview_image_urls[index] if index < len(preview_image_urls) else image_url
         messages.append(
             {
                 "type": "image",
@@ -825,6 +1008,7 @@ def parse_args(
 ) -> tuple[Config, str | None, str | None, str | None, str | None, bool]:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plant-id", default=config.plant_id)
+    parser.add_argument("--plant-ids", default=",".join(config.plant_ids))
     parser.add_argument("--recipient-id", default=config.recipient_id)
     parser.add_argument("--report-type", default=config.report_type)
     parser.add_argument("--report-date", default=config.report_date)
@@ -838,7 +1022,8 @@ def parse_args(
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    config.plant_id = args.plant_id.strip()
+    config.plant_ids = parse_csv_values(args.plant_ids) or parse_csv_values(args.plant_id)
+    config.plant_id = config.plant_ids[0] if config.plant_ids else args.plant_id.strip()
     config.recipient_id = args.recipient_id.strip()
     config.report_type = args.report_type.strip() or config.report_type
     config.report_date = args.report_date.strip() or config.report_date
@@ -920,6 +1105,31 @@ def update_report_result(
 
 
 def build_message(connection: sqlite3.Connection, config: Config) -> str:
+    if len(config.plant_ids) > 1 and config.report_type == "status_snapshot":
+        context = build_multi_report_context(connection=connection, config=config)
+        template_message = str(context["templateMessage"])
+        if not config.openclaw_report_enabled:
+            return trim_text(template_message, config.openclaw_max_chars)
+        try:
+            return run_openclaw_report(config, context)
+        except Exception as error:
+            fallback_note = f"AI所見は一時的に省略しました: {error}"
+            return trim_text(f"{template_message}\n{fallback_note}", config.openclaw_max_chars)
+
+    if len(config.plant_ids) > 1 and config.report_type == "daily_summary":
+        lines = []
+        for plant_id in config.plant_ids:
+            summary_row = fetch_daily_summary(connection, plant_id, config.report_date)
+            lines.append(build_daily_summary(plant_id, config.report_date, summary_row))
+        return trim_text("\n\n".join(lines), config.openclaw_max_chars)
+
+    if len(config.plant_ids) > 1 and config.report_type == "camera_missing":
+        lines = []
+        for plant_id in config.plant_ids:
+            image_row = fetch_latest_image(connection, plant_id)
+            lines.append(build_camera_missing(plant_id, image_row, config.camera_stale_minutes))
+        return trim_text("\n\n".join(lines), config.openclaw_max_chars)
+
     sensor_row = fetch_latest_sensor(connection, config.plant_id)
     image_row = fetch_latest_image(connection, config.plant_id)
     watering_row = fetch_watering_rollup(connection, config.plant_id)
@@ -980,7 +1190,6 @@ def main() -> int:
 
     connection = connect_db(config.db_path)
     try:
-        latest_image_row = fetch_latest_image(connection, config.plant_id)
         existing = existing_report(connection, report_key)
         if existing is not None:
             print(
@@ -999,16 +1208,16 @@ def main() -> int:
             return 0
 
         message_text = message_text_override or (None if image_url else build_message(connection, config))
+        image_urls: list[str] = []
         if image_url is None and config.include_latest_image:
-            image_url = None if latest_image_row is None else latest_image_row["r2_url"]
-            if not image_url:
-                image_url = build_public_media_url(
-                    config,
-                    None if latest_image_row is None else latest_image_row["local_path"],
-                )
+            image_urls = latest_image_urls_for_report(connection, config)
+            image_url = image_urls[0] if image_urls else None
+        elif image_url:
+            image_urls = [image_url]
         if preview_image_url is None:
             preview_image_url = image_url
-        messages = build_line_messages(message_text, image_url, preview_image_url)
+        preview_image_urls = [preview_image_url] if preview_image_url else []
+        messages = build_line_messages_multi(message_text, image_urls, preview_image_urls)
         report_id = str(uuid.uuid4())
 
         if report_key:
@@ -1016,7 +1225,7 @@ def main() -> int:
                 connection,
                 report_id=report_id,
                 report_key=report_key,
-                plant_id=config.plant_id,
+                plant_id=",".join(config.plant_ids),
                 recipient_id=config.recipient_id,
                 report_type=config.report_type,
                 message_text=message_text,
@@ -1036,6 +1245,7 @@ def main() -> int:
                         "ok": True,
                         "dryRun": True,
                         "messages": messages,
+                        "plantIds": config.plant_ids,
                     },
                     ensure_ascii=False,
                 )
@@ -1062,6 +1272,7 @@ def main() -> int:
                 {
                     "ok": True,
                     "reportType": config.report_type,
+                    "plantIds": config.plant_ids,
                     "recipientId": config.recipient_id,
                     "sentAt": utc_now(),
                 },
